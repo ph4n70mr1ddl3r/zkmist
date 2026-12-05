@@ -1,7 +1,11 @@
 //! ZKMist Merkle Tree Builder
 //!
 //! Builds a 26-level Poseidon Merkle tree from the eligibility list.
-//! Must produce the SAME root as the guest program's verification logic.
+//!
+//! ⚠️ Convention note: Top-level functions in `lib.rs` implement the legacy
+//! `light-poseidon` (Circom) sponge convention retained for historical tests.
+//! The production axiom circuit uses [`halo2base`] (`halo2-base` sponge
+//! convention: capacity `2^64`, squeeze permutation, digest at `state[1]`).
 //!
 //! Key invariants:
 //!   - Leaf hash: Poseidon t=2 (1 input), R_F=8, R_P=56
@@ -60,13 +64,11 @@ pub fn field_element_to_bytes(elem: Fr) -> [u8; 32] {
     out
 }
 
-/// Compute the claim nullifier: poseidon(Fr(key), Fr(domain)).
+/// Compute the claim nullifier: `poseidon(Fr(key), Fr(domain))` (legacy Circom convention).
 ///
-/// Uses the interior hasher (t=3, 2 inputs). The domain separator prevents
-/// cross-version nullifier collisions. This MUST produce the same output as
-/// Compute the claim nullifier.
-///
-/// Uses the `ZKMist_V2_NULLIFIER` domain separator.
+/// Uses the interior hasher (t=3, 2 inputs) with the `ZKMist_V2_NULLIFIER`
+/// domain separator. For the production axiom circuit, use
+/// [`halo2base::compute_nullifier`].
 pub fn compute_nullifier(key: &[u8; 32], hasher: &mut Poseidon<Fr>) -> [u8; 32] {
     compute_nullifier_with_domain(key, NULLIFIER_DOMAIN, hasher)
 }
@@ -84,12 +86,17 @@ pub fn compute_nullifier_with_domain(
     domain: &[u8],
     hasher: &mut Poseidon<Fr>,
 ) -> [u8; 32] {
+    assert!(
+        domain.len() <= 32,
+        "domain must be <= 32 bytes (got {})",
+        domain.len()
+    );
     let key_elem = Fr::from_be_bytes_mod_order(key);
     let mut domain_padded = [0u8; 32];
-    let len = domain.len().min(32);
+    let len = domain.len();
     // RIGHT-align (big-endian integer of the bytes) to match the circuit's
     // domain_field_element — see halo2base::compute_nullifier_with_domain.
-    domain_padded[(32 - len)..].copy_from_slice(&domain[..len]);
+    domain_padded[(32 - len)..].copy_from_slice(domain);
     let domain_elem = Fr::from_be_bytes_mod_order(&domain_padded);
     field_element_to_bytes(
         hasher
@@ -118,10 +125,16 @@ pub fn build_tree(addresses: &[[u8; 20]]) -> Vec<Vec<[u8; 32]>> {
 /// Same as `build_tree` but allows specifying the tree depth instead of using
 /// the default `TREE_DEPTH`. Useful for testing with small trees.
 pub fn build_tree_with_depth(addresses: &[[u8; 20]], depth: usize) -> Vec<Vec<[u8; 32]>> {
+    assert!(depth < usize::BITS as usize, "depth {depth} too large");
+    let num_leaves = 1usize << depth;
+    assert!(
+        addresses.len() <= num_leaves,
+        "addresses.len() ({}) exceeds 2^{depth} ({num_leaves})",
+        addresses.len()
+    );
     let mut leaf_hasher = Poseidon::<Fr>::new_circom(1).expect("Invalid leaf params");
     let mut interior_hasher = Poseidon::<Fr>::new_circom(2).expect("Invalid interior params");
 
-    let num_leaves = 1usize << depth;
     let mut layers = Vec::with_capacity(depth + 1);
 
     let mut current_layer: Vec<[u8; 32]> = Vec::with_capacity(num_leaves);
@@ -156,7 +169,6 @@ pub fn tree_root(layers: &[Vec<[u8; 32]>]) -> [u8; 32] {
 }
 
 /// Verify a Merkle proof by recomputing the root from leaf + siblings + path.
-/// This mirrors the guest program's `compute_merkle_root` exactly.
 ///
 /// Returns the computed root. Compare against the trusted root.
 pub fn verify_merkle_proof(
@@ -168,6 +180,11 @@ pub fn verify_merkle_proof(
     let mut hasher = Poseidon::<Fr>::new_circom(2).expect("Invalid interior params");
     let mut current = *leaf;
     for i in 0..siblings.len() {
+        assert!(
+            path_indices[i] <= 1,
+            "path_indices[{i}] = {} must be 0 or 1",
+            path_indices[i]
+        );
         let (left, right) = if path_indices[i] == 1 {
             (siblings[i], current)
         } else {
@@ -233,7 +250,7 @@ pub fn generate_proof(
 // proof for a specific leaf index (much smaller).
 
 /// Magic bytes for the tree cache file format.
-const CACHE_MAGIC: [u8; 4] = [b'Z', b'K', b'M', b'T'];
+const CACHE_MAGIC: [u8; 4] = *b"ZKMT";
 
 /// Serialize all tree layers to a writer.
 ///
@@ -274,26 +291,31 @@ pub fn deserialize_tree<R: Read>(mut reader: R) -> io::Result<Vec<Vec<[u8; 32]>>
     let mut buf4 = [0u8; 4];
     reader.read_exact(&mut buf4)?;
     let num_layers = u32::from_le_bytes(buf4) as usize;
-    if num_layers == 0 || num_layers > 64 {
+    if num_layers == 0 || num_layers > TREE_DEPTH + 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Invalid number of layers: {} (expected 1..=64)", num_layers),
+            format!(
+                "Invalid number of layers: {} (expected 1..={}) — corrupted tree cache file",
+                num_layers,
+                TREE_DEPTH + 1
+            ),
         ));
     }
     let mut layers = Vec::with_capacity(num_layers);
-    for _ in 0..num_layers {
+    for level in 0..num_layers {
         reader.read_exact(&mut buf4)?;
         let num_nodes = u32::from_le_bytes(buf4) as usize;
-        // Bound `num_nodes` BEFORE `Vec::with_capacity(num_nodes)` — it is a
-        // u32 read from an untrusted cache file. A crafted value near u32::MAX
-        // would request ~128 GiB of capacity and OOM-abort; cap it at the size
-        // of the largest legit layer (the production leaf layer, 2^TREE_DEPTH).
-        if num_nodes == 0 || num_nodes > MAX_TREE_CACHE_LAYER_NODES {
+        let expected_nodes = 1usize << (num_layers - 1 - level);
+        // Bound `num_nodes` BEFORE `Vec::with_capacity(num_nodes)` and require
+        // exact binary-tree halving per layer so crafted files cannot reserve
+        // multi-GiB across multiple layers.
+        if num_nodes == 0 || num_nodes > MAX_TREE_CACHE_LAYER_NODES || num_nodes != expected_nodes
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Invalid layer size: {num_nodes} nodes (max 2^{TREE_DEPTH} = \
-                     {MAX_TREE_CACHE_LAYER_NODES}) — corrupted tree cache file"
+                    "Invalid layer {level} size: {num_nodes} nodes (expected {expected_nodes}, \
+                     max 2^{TREE_DEPTH} = {MAX_TREE_CACHE_LAYER_NODES}) — corrupted tree cache file"
                 ),
             ));
         }
@@ -318,7 +340,7 @@ pub fn deserialize_tree<R: Read>(mut reader: R) -> io::Result<Vec<Vec<[u8; 32]>>
 ///   [u32 LE]  depth (number of proof levels)
 ///   [depth × 32 bytes] siblings
 ///   [depth × 1 byte]   path_indices
-const PROOF_CACHE_MAGIC: [u8; 4] = [b'Z', b'K', b'M', b'P'];
+const PROOF_CACHE_MAGIC: [u8; 4] = *b"ZKMP";
 
 /// Maximum Merkle depth accepted by [`deserialize_proof`] / layer count by
 /// [`deserialize_tree`] when reading from an *untrusted* cache file.
@@ -356,6 +378,16 @@ pub fn serialize_proof<W: Write>(
     path_indices: &[u8],
     mut writer: W,
 ) -> io::Result<()> {
+    if siblings.len() != path_indices.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "siblings.len() ({}) != path_indices.len() ({})",
+                siblings.len(),
+                path_indices.len()
+            ),
+        ));
+    }
     // Validate leaf_index fits in u32 (proof cache format limitation).
     // A 26-level tree has 2^26 = 67M leaves, well within u32 range (4.3B).
     // This guard catches accidental misuse with deeper trees.
@@ -426,6 +458,12 @@ pub fn deserialize_proof<R: Read>(mut reader: R) -> io::Result<ProofData> {
     }
     let mut path_indices = vec![0u8; depth];
     reader.read_exact(&mut path_indices)?;
+    if path_indices.iter().any(|&b| b > 1) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid path_indices in proof cache (expected 0 or 1)",
+        ));
+    }
     Ok((root, leaf_index, siblings, path_indices))
 }
 
@@ -460,7 +498,16 @@ pub fn build_tree_streaming_with_depth(
     depth: usize,
     target_index: Option<usize>,
 ) -> StreamingResult {
+    assert!(depth < usize::BITS as usize, "depth {depth} too large");
     let num_leaves = 1usize << depth;
+    assert!(
+        addresses.len() <= num_leaves,
+        "addresses.len() ({}) exceeds 2^{depth} ({num_leaves})",
+        addresses.len()
+    );
+    if let Some(t) = target_index {
+        assert!(t < num_leaves, "target_index ({t}) >= num_leaves ({num_leaves})");
+    }
     let mut leaf_hasher = Poseidon::<Fr>::new_circom(1).expect("Invalid leaf params");
     let mut interior_hasher = Poseidon::<Fr>::new_circom(2).expect("Invalid interior params");
 

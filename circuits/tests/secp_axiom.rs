@@ -76,7 +76,7 @@ fn test_eth_address_known_vector_privkey_one() {
     let (x, y) = native_pubkey(Fq::one());
     let addr = eth_address(&x, &y);
     let expected: [u8; 20] = hex::decode("7e5f4552091a69125d5dfcb7b8c2659029395bdf")
-        .expect("16 hex bytes")
+        .expect("20 hex bytes")
         .try_into()
         .expect("20 bytes");
     assert_eq!(
@@ -126,7 +126,7 @@ fn test_halo2ecc_secp256k1_pubkey_byte_bridge() {
                 v < BigUint::from(256u64),
                 "extracted byte >= 256 (range check failed)"
             );
-            v.iter_u64_digits().next().unwrap() as u8
+            v.iter_u64_digits().next().unwrap_or(0) as u8
         })
         .collect();
     let (x_le, y_le) = le_bytes.split_at(32);

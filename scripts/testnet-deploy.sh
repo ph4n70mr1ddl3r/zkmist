@@ -17,7 +17,7 @@
 # Prerequisites:
 #   - Foundry (forge, cast) installed
 #   - PRIVATE_KEY set (needs ETH on Base Sepolia for gas)
-#   - Get testnet ETH: https://www.coinbase.com/faucets/base-ethereum-goerli-testnet
+#   - Get testnet ETH: https://www.alchemy.com/faucets/base-sepolia (or Coinbase Base Sepolia faucet)
 #
 # Usage:
 #   export PRIVATE_KEY=0x...
@@ -52,22 +52,24 @@ if [ -z "${PRIVATE_KEY:-}" ]; then
     exit 1
 fi
 
-if ! command -v forge &> /dev/null; then
-    echo -e "${RED}ERROR: forge not found. Install Foundry: https://getfoundry.sh${NC}"
-    exit 1
-fi
+for bin in forge cast; do
+    if ! command -v "$bin" &> /dev/null; then
+        echo -e "${RED}ERROR: $bin not found. Install Foundry: https://getfoundry.sh${NC}"
+        exit 1
+    fi
+done
 
 # Check deployer balance
 echo "Pre-flight checks..."
-DEPLOYER=$(cast wallet address --private-key "$PRIVATE_KEY" 2>/dev/null || echo "unknown")
+DEPLOYER=$(ETH_PRIVATE_KEY="$PRIVATE_KEY" cast wallet address 2>/dev/null || echo "unknown")
 echo "  Deployer: $DEPLOYER"
 
 BALANCE=$(cast balance "$DEPLOYER" --rpc-url "$BASE_SEPOLIA_RPC" 2>/dev/null || echo "0")
 echo "  Balance: $(cast to-unit "$BALANCE" eth 2>/dev/null || echo "unknown") ETH"
 
 if [ "$BALANCE" = "0" ]; then
-    echo -e "${YELLOW}WARNING: Deployer has no ETH. Get testnet ETH from:${NC}"
-    echo "  https://www.coinbase.com/faucets/base-ethereum-goerli-testnet"
+    echo -e "${YELLOW}WARNING: Deployer has no ETH. Get Base Sepolia ETH from:${NC}"
+    echo "  https://www.alchemy.com/faucets/base-sepolia"
 fi
 
 # Check chain ID
@@ -89,7 +91,11 @@ echo -e "  ${GREEN}✓ Build successful${NC}"
 # ── Run tests ────────────────────────────────────────────────────────
 echo ""
 echo "Running contract tests..."
-forge test --quiet -vvv
+if ! forge test --quiet; then
+    echo -e "${RED}Contract tests FAILED — re-running with traces:${NC}"
+    forge test -vvv
+    exit 1
+fi
 echo -e "  ${GREEN}✓ All tests passed${NC}"
 
 echo ""
@@ -110,18 +116,18 @@ fi
 echo ""
 echo "Deploying..."
 
-# Deploy using forge script
+# Deploy using forge script (Deploy.s.sol reads PRIVATE_KEY from env).
 forge script script/Deploy.s.sol \
     --rpc-url "$BASE_SEPOLIA_RPC" \
     --broadcast \
-    --private-key "$PRIVATE_KEY" \
     -vvv
 
 # ── Post-deployment: extract addresses and root ───────────────────────
 MERKLE_ROOT=$(grep 'MERKLE_ROOT =' "$CONTRACTS_DIR/script/Deploy.s.sol" | sed 's/.*= *//; s/;.*//' | tr -d ' ')
 
 BROADCAST_DIR="$CONTRACTS_DIR/broadcast/Deploy.s.sol/$EXPECTED_CHAIN_ID"
-LATEST_RUN=$(ls -t "$BROADCAST_DIR"/run-*.json 2>/dev/null | head -1)
+LATEST_RUN="$BROADCAST_DIR/run-latest.json"
+[ -f "$LATEST_RUN" ] || LATEST_RUN=""
 
 VERIFIER_ADDR=""
 TOKEN_ADDR=""
@@ -163,31 +169,40 @@ if [ -n "$LATEST_RUN" ]; then
 fi
 
 # ── Verify contracts on BaseScan ──────────────────────────────────────
-# Gate on the THREE contracts that actually get deployed. The previous gate
-# also required a non-empty VK_ADDR; since the axiom VK is inline (no
-# Halo2VerifyingKey contract), VK_ADDR was always empty and this whole block
-# was dead code — a testnet deploy silently skipped BaseScan verification.
+VERIFY_KEY="${BASESCAN_API_KEY:-${ETHERSCAN_API_KEY:-}}"
+VERIFY_KEY_FLAG=()
+if [ -n "$VERIFY_KEY" ]; then
+    VERIFY_KEY_FLAG=(--etherscan-api-key "$VERIFY_KEY")
+    export ETHERSCAN_API_KEY="$VERIFY_KEY"
+else
+    echo -e "${YELLOW}⚠️  No Basescan/Etherscan API key set; verification may fail.${NC}"
+fi
+
 if [ -n "$VERIFIER_ADDR" ] && [ -n "$TOKEN_ADDR" ] && [ -n "$AIRDROP_ADDR" ]; then
     echo ""
     echo "Verifying contracts on BaseScan..."
 
-    forge verify-contract "$VERIFIER_ADDR" Halo2Verifier --chain base-sepolia --watch 2>&1 || \
+    if forge verify-contract "$VERIFIER_ADDR" Halo2Verifier "${VERIFY_KEY_FLAG[@]}" --chain base_sepolia --watch 2>&1; then
+        echo -e "  ${GREEN}✓${NC} Halo2Verifier verified"
+    else
         echo -e "  ${YELLOW}Verifier verification failed (may need manual retry)${NC}"
-    echo -e "  ${GREEN}✓${NC} Halo2Verifier verified"
+    fi
 
-    forge verify-contract "$TOKEN_ADDR" ZKMToken --chain base-sepolia --watch 2>&1 || \
+    if forge verify-contract "$TOKEN_ADDR" ZKMToken --constructor-args \
+        "$(cast abi-encode "constructor(address)" "$AIRDROP_ADDR")" \
+        "${VERIFY_KEY_FLAG[@]}" --chain base_sepolia --watch 2>&1; then
+        echo -e "  ${GREEN}✓${NC} ZKMToken verified"
+    else
         echo -e "  ${YELLOW}Token verification failed (may need manual retry)${NC}"
-    echo -e "  ${GREEN}✓${NC} ZKMToken verified"
+    fi
 
-    # ZKMAirdrop's constructor is (address token, address verifier, bytes32
-    # merkleRoot) — 3 args, matching contracts/src/ZKMAirdrop.sol. The prior
-    # 4-arg abi-encode (which interpolated a VK_ADDR) would have produced a
-    # wrong constructor-args ABI and failed BaseScan verification.
-    forge verify-contract "$AIRDROP_ADDR" ZKMAirdrop --constructor-args \
+    if forge verify-contract "$AIRDROP_ADDR" ZKMAirdrop --constructor-args \
         "$(cast abi-encode "constructor(address,address,bytes32)" "$TOKEN_ADDR" "$VERIFIER_ADDR" "$MERKLE_ROOT")" \
-        --chain base-sepolia --watch 2>&1 || \
+        "${VERIFY_KEY_FLAG[@]}" --chain base_sepolia --watch 2>&1; then
+        echo -e "  ${GREEN}✓${NC} ZKMAirdrop verified"
+    else
         echo -e "  ${YELLOW}Airdrop verification failed (may need manual retry)${NC}"
-    echo -e "  ${GREEN}✓${NC} ZKMAirdrop verified"
+    fi
 fi
 
 
@@ -220,7 +235,7 @@ echo "     cargo run --release -p zkmist-cli --bin zkmist -- submit proof.json -
 echo ""
 echo "  4. Run on-chain monitor:"
 if [ -n "$AIRDROP_ADDR" ]; then
-    echo "     cargo run -p zkmist-tools --bin monitor -- $AIRDROP_ADDR --rpc $BASE_SEPOLIA_RPC --once"
+    echo "     cargo run -p zkmist-tools --features monitoring --bin monitor -- $AIRDROP_ADDR --rpc $BASE_SEPOLIA_RPC --once"
 else
-    echo "     cargo run -p zkmist-tools --bin monitor -- <airdrop_address> --rpc $BASE_SEPOLIA_RPC --once"
+    echo "     cargo run -p zkmist-tools --features monitoring --bin monitor -- <airdrop_address> --rpc $BASE_SEPOLIA_RPC --once"
 fi

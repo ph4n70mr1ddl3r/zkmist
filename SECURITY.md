@@ -50,17 +50,31 @@ We ask that you:
 - Double-claim prevention relies on the nullifier uniqueness of `poseidon(key, domain)`
 
 ### ZK Circuits
-- The secp256k1 scalar multiplication runs on **halo2-ecc's audited chips**
+- The secp256k1 scalar multiplication runs on **halo2-ecc chips**
   (`secp_axiom.rs`); the custom surface is the pubkey **byte-bridge**,
   the Keccak-256 chip, the Poseidon/Merkle gadgets, and the three-pillar wiring.
-- Production circuit degree is **k=21** (axiom backend); the pinned SRS is k=23.
-- **An external security audit of the custom gadgets/wiring is required** before mainnet deployment
-- The code recommends using proven alternatives (`scroll-tech/halo2-secp256k1`, `halo2wrong`)
+- Advice columns are shaped for **k=21** (~1.69M cells) while the pinned PSE
+  ceremony SRS and deployed `Halo2Verifier.axiom.sol` Plonk domain run at **k=23**.
 
-### CLI
-- Private keys are read from hidden input or files with permission checks
-- The eligibility list Merkle root is hardcoded and verified against the manifest
-- Proof files contain nullifiers but never the qualified address
+### CLI & Protocol Hardening
+- Private keys are read from hidden input (`rpassword`) or files checked for safe
+  permissions (`--key-file`), zeroized on drop (`zeroize::Zeroizing`). Passing
+  `--private-key` on the command line is discouraged because CLI arguments leak
+  to shell history and process listings (`ps`).
+- Eligibility files are verified per-shard via SHA-256 against `manifest.json`,
+  which is checked against the compiled-in `KNOWN_MERKLE_ROOT`. The raw snapshot
+  was extracted from public Ethereum L1 BigQuery data (`>= 0.004 ETH` cumulative
+  successful transaction fees before `2026-01-01 00:00:00 UTC`).
+- Cross-chain replay protection: `ZKMAirdrop.claim()` binds `block.chainid`
+  (`8453`) as the 4th verifier public instance `[merkleRoot, nullifier, recipient, chain_id]`.
+- Canonical nullifier check: `ZKMAirdrop.claim()` enforces `uint256(nullifier) < f_q`
+  (BN254 scalar field order) in addition to `nullifier != 0`, preventing modular
+  aliasing above `f_q`.
+- Network & timing privacy: Direct RPC queries (`status`, `submit`) and
+  relayer HTTP calls expose the caller's IP address to the endpoint operator;
+  privacy-sensitive claimants should route submissions through a VPN or Tor.
+- Proof files contain nullifiers and recipient addresses (never the qualified L1
+  address or private key) and are written atomically with mode `0600`.
 
 ## Audit Status
 
@@ -90,27 +104,27 @@ Before mainnet deployment, ALL of the following must be completed:
 - [ ] **External security audit** of the custom circuit surface (pubkey
   byte-bridge, Keccak chip, Poseidon/Merkle gadgets, three-pillar wiring) —
   **STILL OPEN; mainnet deployed without it (documented deviation)**
-- [x] **Generate the on-chain verifier** from the real circuit VK. **✅ Done (axiom backend, k=21):** `Halo2Verifier.axiom.sol` is the snark-verifier-generated verifier with the VK embedded inline (565 non-zero `mstore` constants; no separate `Halo2VerifyingKey.sol`). Emitted by `circuits/tests/claim_evm_roundtrip.rs` under `ZKMIST_EMIT_VERIFIER` + `ZKMIST_USE_PINNED_SRS=1` against the pinned PSE ceremony SRS:
+- [x] **Generate the on-chain verifier** from the real circuit VK. **✅ Done (axiom backend, k=21 advice / k=23 Plonk domain):** `Halo2Verifier.axiom.sol` is the snark-verifier-generated verifier with the VK embedded inline (571 non-zero `mstore` constants; no separate `Halo2VerifyingKey.sol`). Emitted by `circuits/tests/claim_evm_roundtrip.rs` under `ZKMIST_RUN_CLAIM_ROUNDTRIP=1` + `ZKMIST_EMIT_VERIFIER` + `ZKMIST_USE_PINNED_SRS=1` against the pinned PSE ceremony SRS:
   ```
   ZKMIST_RUN_CLAIM_ROUNDTRIP=1 \
   ZKMIST_EMIT_VERIFIER=contracts/src/Halo2Verifier.axiom.sol \
   ZKMIST_USE_PINNED_SRS=1 \
   cargo test --release -p zkmist-circuits test_claim_circuit_evm_roundtrip -- --nocapture
   ```
-  See [DEPLOYMENT.md](./DEPLOYMENT.md) Phase 3. The readiness checker confirms `AXIOM_CIRCUIT_K=21` and real VK data; the real-KZG → on-chain round-trip (`RUN_REAL_ROUNDTRIP=1 forge test --match-contract RealRoundtrip`) passes.
-- [x] **Verify VK matches the circuit** — the readiness checker confirms prover `AXIOM_CIRCUIT_K=21` and real VK data; the on-chain round-trip is the end-to-end k/VK consistency gate.
-- [x] **Testnet deployment** — **SKIPPED (documented deviation):** mainnet was deployed first, on 2026-07-06, without a Base Sepolia rehearsal. See [DEPLOYMENT.md](./DEPLOYMENT.md) Phase 5 and [STATUS.md](./STATUS.md).
+  See [DEPLOYMENT.md](./DEPLOYMENT.md) Phase 3. The readiness checker confirms `AXIOM_CIRCUIT_K=21`, pairing gate presence, and verifier SHA-256 pinning; the real-KZG → on-chain round-trip (`RUN_REAL_ROUNDTRIP=1 forge test --match-contract RealRoundtrip`) verifies honest and negative rejection cases.
+- [x] **Verify VK matches the circuit** — the readiness checker confirms prover `AXIOM_CIRCUIT_K=21` and pinned verifier artifact; the on-chain round-trip is the end-to-end k/VK consistency gate.
+- [–] **Testnet deployment** — **SKIPPED (documented deviation):** mainnet was deployed first, on 2026-07-06, without a Base Sepolia rehearsal. See [DEPLOYMENT.md](./DEPLOYMENT.md) Phase 5 and [STATUS.md](./STATUS.md).
 - [x] **Real claims on mainnet** — the live contract has accepted real claims (the strongest available E2E: real prover, real gas, immutable verifier). `scripts/e2e-test.sh` remains available for local regression testing.
 
 ### High Priority
-- [x] **Regenerate gas snapshot**: `cd contracts && forge snapshot` (71 tests; snapshot committed)
+- [x] **Regenerate gas snapshot**: `cd contracts && forge snapshot` (77 default tests; snapshot committed)
 - [x] **Add mint validation** to ZKMToken: reject zero address and zero amount ✅
 - [x] **Add deadline rejection test**: verify claims rejected after 2027-01-01 ✅
 - [x] **Add deployer balance check**: deploy script verifies sufficient ETH ✅
-- [x] **Add verifier rejection test**: integration test confirms placeholder verifier rejected ✅
-- [x] **Update `AIRDROP_CONTRACT`** in `cli/src/constants.rs` after deployment ✅ (`5e1818f`)
+- [x] **Add verifier & malleability negative tests**: Foundry suite (`ZKM.verify.t.sol`, `Malleability.t.sol`, `ZKM.realroundtrip.t.sol`) rejects wrong recipient, wrong nullifier (`0`, `>= f_q`, mismatched), wrong chain ID, and tampered proofs ✅
+- [x] **Update `AIRDROP_CONTRACT`** in `cli/src/constants.rs` after deployment ✅
 - [x] **Generate real proof + verify on mainnet end-to-end** ✅ (live claims since 2026-07-06)
-- [x] **Proof size validation**: ✅ measured **1376 bytes** (SHPLONK, k=21) against the
+- [x] **Proof size validation**: ✅ measured **1376 bytes** (SHPLONK) against the
   client bounds `[500, 4000]` (`PROOF_LENGTH_MIN`/`MAX`) and expected
   `PROOF_LENGTH_EXPECTED = 1376` in `cli/src/constants.rs`. (The pre-axiom
   "~5888 bytes / [4000, 8000]" estimate was stale and would have rejected every
@@ -118,12 +132,12 @@ Before mainnet deployment, ALL of the following must be completed:
 - [x] **Run the readiness checker**: `cargo run -p zkmist-tools --bin readiness` —
   the verifier byte-pin `[1f/8]` and constants checks are green. (Housekeeping
   gates — clippy/fmt — are tracked separately from soundness.)
-- [ ] **Set up on-chain monitor** (Phase 7 — open): `cargo run -p zkmist-tools --bin monitor -- <airdrop_address>`
+- [ ] **Set up on-chain monitor** (Phase 7 — open): `cargo run -p zkmist-tools --features monitoring --bin monitor -- <airdrop_address>`
 
 ### Recommended
 - [x] Integration test: generate real Halo2 proof → submit to a chain — ✅ superseded by real mainnet claims + the opt-in Forge round-trip (`RUN_REAL_ROUNDTRIP=1`)
-- [x] Fuzz test the circuit with random private keys (not just test vector) ✅ Added diverse test vectors (7 keys including edge cases)
-- [x] Benchmark proving time + memory on reference hardware ✅ measured 2026-12-05 — [docs/benchmarks.md](./docs/benchmarks.md) (34 s full round-trip, 5.5 GiB peak, 16-core desktop)
+- [x] Cross-check circuit vectors & edge cases ✅ property/edge-case tests across `circuits/`, `cli/`, `merkle-tree/`, and `contracts/test/ZKM.fuzz.t.sol`
+- [x] Benchmark proving time + memory ✅ [docs/benchmarks.md](./docs/benchmarks.md) (`34 s` / `5.5 GiB` under `k=21` dev SRS on 16-core desktop; mainnet `k=23` domain uses `~20+ GiB` RAM)
 - [ ] Set up monitoring/alerting for the deployed contracts (Phase 7 — open)
   - Run: `cargo run -p zkmist-tools --features monitoring --bin monitor -- <address> --rpc https://mainnet.base.org`
 - [x] Replace the hand-rolled secp256k1 with an audited library ✅ done via the axiom migration (`halo2-ecc` chips in `secp_axiom.rs`); the remaining custom glue is the external-audit scope above
@@ -304,8 +318,7 @@ The conclusion is unchanged.)
 For context, winning the Powerball jackpot (~1 in 292 million, ≈ 3.4 × 10⁻⁹)
 is roughly **10⁵⁶ times more likely** than a single nullifier collision.
 
-The empirical 50,000-key uniqueness test provides additional confidence,
-though the theoretical bound alone is overwhelmingly sufficient.
+The theoretical birthday bound above alone is overwhelmingly sufficient (nullifier uniqueness tests in the Rust suite provide additional sanity checks).
 
 ## Post-Deployment Monitoring
 
@@ -317,8 +330,8 @@ Once the contracts are deployed on Base mainnet, the following should be monitor
 |--------|--------|-----------------|
 | Claims per hour | `airdrop.totalClaims()` diff over 1h | > 10,000/h (abnormal surge) |
 | Gas price spike during claims | Block base fee | > 10 gwei sustained |
-| Duplicate nullifier attempt | Watch `Claimed` event revert logs | Any occurrence |
-| Supply anomaly | `token.totalSupply()` vs `claims × 10,000` | Mismatch |
+| Duplicate nullifier attempt | Watch reverted `claim()` tx logs for `"Already claimed"` | Any abnormal spike |
+| Supply anomaly | `token.totalSupply()` vs `claims × 10,000e18` | `totalSupply() > claims × 10,000e18` (less is normal when holders burn) |
 
 ### Simple Monitoring Script (example)
 
@@ -336,4 +349,4 @@ done
 - **BaseScan alerts**: Set up email/webhook for all transactions to the airdrop contract
 - **Tenderly** or **OpenZeppelin Defender**: Transaction monitoring + anomaly detection
 - **Dune dashboard**: Track cumulative claims, supply, and burn rate over time
-- **GitHub Actions scheduled job**: Run a lightweight health-check weekly (see `ci.yml` schedule — Sunday 03:00 UTC)
+- **GitHub Actions scheduled job**: Run weekly CI including the slow `ZKMIST_RUN_CLAIM_ROUNDTRIP=1` `claim_evm_roundtrip` test (`ci.yml` schedule — Sunday 03:00 UTC)

@@ -15,6 +15,7 @@
 //!                                                              └─► Merkle proof ──► root (== expected)
 //! privkey ──► recompose(key) ──► poseidon(key, domain) = nullifier (== expected)
 //! recipient: public input, constrained non-zero uint160
+//! chain_id:  public input, copy-constrained to the proof instance column
 //! ```
 //!
 //! # Soundness bindings (§5/§5a)
@@ -63,7 +64,7 @@ use crate::{
 /// Prove one ZKMist V2 claim on the axiom eDSL (positive happy path).
 ///
 /// Compute the claim's public outputs in-circuit: `(merkle_root, nullifier,
-/// recipient)`, with all §5/§5a bindings enforced (K<n range proof,
+/// recipient, chain_id)`, with all §5/§5a bindings enforced (K<n range proof,
 /// leaf↔address, nullifier↔scalar, recipient↔uint160) but **without** asserting
 /// them to expected values. A caller exposes them as public instances (on-chain
 /// verifier checks) or asserts them as constants (test harness).

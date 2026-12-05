@@ -16,12 +16,12 @@ contract BugHuntTest is Test {
 
         address airdropAddr = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
         token = new ZKMToken(airdropAddr);
-        
+
         airdrop = new ZKMAirdrop(address(token), address(verifier), bytes32(0));
     }
 
     function test_emptyProof() public {
-        vm.expectRevert();
+        vm.expectRevert(bytes("Invalid proof"));
         airdrop.claim("", bytes32(uint256(1)), address(0x123));
     }
 }

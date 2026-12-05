@@ -22,10 +22,11 @@ Live claim/supply counters: run `zkmist status`, or query `totalClaims()` / `tot
 
 ## Soundness posture — read before relying on this for value
 
-- The axiom Halo2-KZG circuit (secp byte-bridge, Keccak chip, Poseidon/Merkle gadgets,
-  three-pillar wiring) has **passed the project's own test gates** (happy path + four
-  negative forgery cases at production depth, real-KZG round-trip, on-chain verifier
-  round-trip) but has **NOT had an independent external audit** (DEPLOYMENT.md Phase 1).
+- The axiom Halo2-KZG circuit (`k=21` advice columns; deployed `Halo2Verifier.axiom.sol`
+  on the `k=23` Plonk domain matching `params-k23.bin`) has **passed the project's
+  own test gates** (happy path + negative forgery cases at production depth, real-KZG
+  round-trip, on-chain verifier round-trip) but has **NOT had an independent external
+  audit** (DEPLOYMENT.md Phase 1).
 - The KZG SRS is the public PSE perpetual-powers-of-tau ceremony file
   (k=23, provenance byte-confirmed against the beaconed transcript); the on-chain
   verifier is byte-pinned by the readiness checker (`[1f/8]`).
@@ -40,7 +41,7 @@ Live claim/supply counters: run `zkmist status`, or query `totalClaims()` / `tot
 | Item | Status |
 |---|---|
 | External audit of the custom circuit surface (Phase 1) | **Open — the only soundness blocker left** |
-| Post-deployment monitoring (Phase 7) | Open — run `tools/src/monitor.rs` against the deployed contracts |
+| Post-deployment monitoring (Phase 7) | Open — run `cargo run -p zkmist-tools --features monitoring --bin monitor -- 0x4c750652C84Ce52215c093Bd693f63DefDbAe14a` |
 | Opt-in on-chain round-trip as a standing CI gate | Open — fixture is gitignored by design; regenerate + run before any trust-critical change |
 
 ## How the docs are organized

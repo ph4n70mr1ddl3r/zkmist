@@ -6,18 +6,14 @@
 [DEPLOYMENT.md](./DEPLOYMENT.md), and
 [docs/axiom-backend-migration.md](./docs/axiom-backend-migration.md). Written
 pre-axiom-migration: numbers and identifiers below (proof k-values, gas
-costs, the legacy Merkle root `0x1eaf…7844`, PSE-era file names) describe the
-retired PSE stack and the pre-axiom tree convention. The committed root is now
-`0x00cf0f…c0ba` under the halo2-base Poseidon convention (`merkle-tree/src/halo2base.rs`),
-the production circuit is k=21 on the axiom stack, measured claim gas is
-304,591 ([docs/benchmarks.md](./docs/benchmarks.md)), and the contracts are
-LIVE on Base mainnet ([DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)).
-**Author:** ZKMist Community  
-
-> **NOTE:** This document describes the current ZKMist architecture using Halo2-KZG custom circuits.  
-> The prior RISC Zero ("V1") approach has been fully removed. All references to "V1", "V2", and  
-> "prior approach" below are preserved for historical context but the codebase now contains only  
-> the Halo2-KZG implementation. Contract names no longer carry "V2" suffixes.
+costs, the legacy Merkle root `0x1eaf…7844`, PSE-era file names, V1 references)
+describe the retired PSE stack and the pre-axiom tree convention. The committed
+root is now `0x00cf0f…c0ba` under the halo2-base Poseidon convention
+(`merkle-tree/src/halo2base.rs`), the circuit shapes advice columns at k=21
+on the k=23 Plonk domain, measured revm verifier gas is 304,591 (`ZKMAirdrop.claim()`
+execution is 360,653 — [docs/benchmarks.md](./docs/benchmarks.md)), and the
+contracts are LIVE on Base mainnet ([DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)).
+**Author:** ZKMist Community
 
 ---
 
@@ -1099,7 +1095,6 @@ With an experienced Halo2 developer, phases 2-3 could be compressed to ~3 weeks.
 | **Nullifier collision** | Two different keys produce same nullifier | Poseidon hash collision resistance (~2¹²⁸ security level) |
 | **Proof malleability** | Attacker modifies proof without detection | KZG binding property; public inputs are part of proof verification |
 | **Front-running** | Attacker submits proof before original claimant | Recipient is bound in proof; attacker cannot change it |
-| **Nullifier collision** | Two different keys produce same nullifier | Poseidon hash collision resistance (~2¹²⁸ security level) |
 
 ### 16.2 Security Properties
 

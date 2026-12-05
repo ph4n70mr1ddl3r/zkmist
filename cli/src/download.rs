@@ -67,20 +67,42 @@ pub async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, 
 
 /// Try downloading a single eligibility file from GitHub Releases.
 ///
+/// Reuses an existing `tokio::runtime::Runtime` and `reqwest::Client` so
+/// downloading 65 shards keeps TLS/HTTP connections warm.
+pub fn try_download_file_with_client(
+    rt: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    filename: &str,
+    dest: &std::path::Path,
+    expected_hash: &str,
+) -> Result<bool, String> {
+    let github_url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        GITHUB_REPO, ELIGIBILITY_RELEASE_TAG, filename
+    );
+
+    match rt.block_on(download_and_verify_to_file_async(
+        Some(client),
+        &github_url,
+        expected_hash,
+        dest.to_path_buf(),
+    )) {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            eprintln!("      ⚠ GitHub download of {} failed: {}", filename, e);
+            Ok(false)
+        }
+    }
+}
+
+/// Try downloading a single eligibility file from GitHub Releases.
+///
 /// Returns `Ok(true)` if downloaded + hash-verified, `Ok(false)` if the source
 /// failed (network, HTTP, or SHA-256 mismatch). The file is STREAMED to disk
-/// via [`download_and_verify_to_file`]: written to `dest.with_extension("part")`
+/// via [`download_and_verify_to_file`]: written to a sibling `.part.<pid>` file
 /// and atomically renamed onto `dest` only after the SHA-256 matches, with the
 /// body NEVER buffered in memory.
-///
-/// This matters because each eligibility file can be hundreds of MB (~1.4 GB
-/// for a ~32M-address CSV at ~43 B/line). The previous implementation called a
-/// `download_and_verify` helper that did `resp.bytes().await` — buffering the
-/// ENTIRE body in RAM before the hash check — and then `std::fs::write`. That
-/// ~1.4 GB transient OOM-killed `zkmist fetch` on memory-constrained claimant
-/// hosts, exactly the failure mode the SRS download path avoids by streaming
-/// (`download_and_verify_to_file`); the eligibility files are similarly large
-/// and now get the same streaming treatment.
+#[allow(dead_code)]
 pub fn try_download_file(
     filename: &str,
     dest: &std::path::Path,
@@ -133,13 +155,41 @@ pub fn download_and_verify_to_file(
     dest: &std::path::Path,
 ) -> Result<u64, String> {
     block_on_download(download_and_verify_to_file_async(
+        None,
         url,
         expected_hash,
         dest.to_path_buf(),
     ))
 }
 
+fn normalize_sha256_hex(expected_hash: &str) -> String {
+    let trimmed = expected_hash.trim();
+    trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed)
+        .to_lowercase()
+}
+
+fn unique_part_path(dest: &std::path::Path) -> std::path::PathBuf {
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let part_name = format!("{fname}.part.{pid}.{nanos}");
+    match dest.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(part_name),
+        _ => std::path::PathBuf::from(part_name),
+    }
+}
+
 async fn download_and_verify_to_file_async(
+    shared_client: Option<&reqwest::Client>,
     url: &str,
     expected_hash: &str,
     dest: std::path::PathBuf,
@@ -147,11 +197,18 @@ async fn download_and_verify_to_file_async(
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
-    let client = reqwest::Client::builder()
-        // Allow generous time for a large, slow download (claimant bandwidth).
-        .timeout(std::time::Duration::from_secs(3600))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let owned_client;
+    let client = match shared_client {
+        Some(c) => c,
+        None => {
+            owned_client = reqwest::Client::builder()
+                // Allow generous time for a large, slow download (claimant bandwidth).
+                .timeout(std::time::Duration::from_secs(3600))
+                .build()
+                .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+            &owned_client
+        }
+    };
     let resp = client
         .get(url)
         .send()
@@ -161,26 +218,32 @@ async fn download_and_verify_to_file_async(
         return Err(format!("HTTP {} for {}", resp.status(), url));
     }
 
+    let label = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
     let total = resp.content_length();
     let pb = match total {
         Some(n) => indicatif::ProgressBar::new(n),
         None => indicatif::ProgressBar::new_spinner(),
     };
-    if let Some(n) = total {
-        let _ = n; // length already passed to the bar
+    if total.is_some() {
         pb.set_style(
             indicatif::ProgressStyle::with_template(
-                "{spinner} [{elapsed_precise}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
+                "{spinner} {msg} [{elapsed_precise}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
             )
             .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
         );
     }
-    pb.set_message("KZG SRS");
+    pb.set_message(label.clone());
 
     if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create cache dir: {e}"))?;
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("create cache dir: {e}"))?;
+        }
     }
-    let tmp = dest.with_extension("part");
+    let tmp = unique_part_path(&dest);
     let mut file = tokio::fs::File::create(&tmp)
         .await
         .map_err(|e| format!("create {}: {e}", tmp.display()))?;
@@ -189,22 +252,39 @@ async fn download_and_verify_to_file_async(
     let mut stream = resp.bytes_stream();
     let mut written: u64 = 0;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("stream read failed: {e}"))?;
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!("stream read failed: {e}"));
+            }
+        };
         hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| format!("write failed: {e}"))?;
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(format!("write failed: {e}"));
+        }
         written += chunk.len() as u64;
         pb.inc(chunk.len() as u64);
     }
-    file.flush()
-        .await
-        .map_err(|e| format!("flush failed: {e}"))?;
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("flush failed: {e}"));
+    }
+    if let Err(e) = file.sync_all().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("sync failed: {e}"));
+    }
     drop(file);
-    pb.finish_with_message("KZG SRS downloaded");
+    pb.finish_with_message(format!("{label} downloaded"));
 
     let got = hex::encode(hasher.finalize());
-    if got != expected_hash.trim().to_lowercase() {
+    let expected_norm = normalize_sha256_hex(expected_hash);
+    if got != expected_norm {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(format!(
             "SHA-256 mismatch: expected {}, got {}",
@@ -218,7 +298,7 @@ async fn download_and_verify_to_file_async(
     Ok(written)
 }
 
-/// Verify an existing file's SHA-256 against `expected_hash` (lowercase hex).
+/// Verify an existing file's SHA-256 against `expected_hash` (hex, optional `0x`).
 ///
 /// Used to re-check a cached KZG SRS against the pinned trust root before
 /// loading it, so a tampered cache file is rejected. Reads in 64 KiB chunks
@@ -239,7 +319,7 @@ pub fn verify_file_sha256(path: &std::path::Path, expected_hash: &str) -> Result
         hasher.update(&buf[..n]);
     }
     let got = hex::encode(hasher.finalize());
-    Ok(got == expected_hash.trim().to_lowercase())
+    Ok(got == normalize_sha256_hex(expected_hash))
 }
 
 #[cfg(test)]

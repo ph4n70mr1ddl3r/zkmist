@@ -12,9 +12,8 @@
 //! - 1f. Halo2Verifier.axiom.sol byte-integrity vs pinned SHA-256
 //! - 2. Merkle root matches the known eligibility tree root
 //! - 3. Constants are consistent between CLI and contracts
-//! - 3b. VK k-value matches prover CIRCUIT_K
 //! - 4. No placeholder values remain
-//! - 5. Cargo clippy passes
+//! - 5. Cargo clippy passes (including `--features monitoring`)
 //! - 6. Cargo fmt passes
 //! - 7. Forge tests pass
 //! - 8. Cargo tests pass
@@ -72,24 +71,32 @@ const MAINNET_VERIFIER_SHA256: &str =
     "0f07addf55779f5e451bcf5da1c4c391c063b84844764bc43c351d462ee02345";
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let skip_slow = args.iter().any(|a| a == "--skip-slow");
-    // `--strict` fails the run on KNOWN deployment blockers (VK regen, SRS
-    // pinning, placeholder AIRDROP_CONTRACT) too — use it for the manual /
-    // scheduled deploy gate. The default (PR) mode treats those blockers as
-    // advisory so the gate is green unless something genuinely *regresses*.
-    let strict = args.iter().any(|a| a == "--strict");
-
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        eprintln!("ZKMist Pre-Deployment Readiness Checker");
-        eprintln!();
-        eprintln!("Usage: readiness [OPTIONS]");
-        eprintln!();
-        eprintln!("Options:");
-        eprintln!("  --skip-slow   Skip slow checks (MockProver, forge test)");
-        eprintln!("  --strict      Fail on KNOWN deploy blockers too (deploy gate)");
-        eprintln!("  --help        Show this help");
-        std::process::exit(0);
+    let mut skip_slow = false;
+    let mut strict = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--skip-slow" => skip_slow = true,
+            // `--strict` fails the run on KNOWN deployment blockers (VK regen, SRS
+            // pinning, placeholder AIRDROP_CONTRACT) too — use it for the manual /
+            // scheduled deploy gate.
+            "--strict" => strict = true,
+            "--help" | "-h" => {
+                eprintln!("ZKMist Pre-Deployment Readiness Checker");
+                eprintln!();
+                eprintln!("Usage: readiness [OPTIONS]");
+                eprintln!();
+                eprintln!("Options:");
+                eprintln!("  --skip-slow   Skip slow checks (cargo test, forge test)");
+                eprintln!("  --strict      Fail on KNOWN deploy blockers too (deploy gate)");
+                eprintln!("  --help        Show this help");
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("Unknown option: {other}");
+                eprintln!("Usage: readiness [--skip-slow] [--strict] [--help]");
+                std::process::exit(2);
+            }
+        }
     }
 
     eprintln!("╔════════════════════════════════════════════════════════════╗");
@@ -401,12 +408,10 @@ fn main() {
     let airdrop_test_root = find_test_merkle_root(&root.join("contracts/test"));
 
     match (cli_root.as_deref(), deploy_root.as_deref()) {
-        (Some(cli), Some(deploy)) if !cli.is_empty() && cli == deploy => {
-            eprintln!(
-                "      ✅ Merkle root consistent: {}...{}",
-                &cli[..18],
-                &cli[cli.len() - 8..]
-            );
+        (Some(cli), Some(deploy)) if !cli.is_empty() && cli.eq_ignore_ascii_case(deploy) => {
+            let prefix = &cli[..cli.len().min(18)];
+            let suffix = &cli[cli.len().saturating_sub(8)..];
+            eprintln!("      ✅ Merkle root consistent: {prefix}...{suffix}");
             passed += 1;
         }
         (Some(cli), Some(deploy)) if !cli.is_empty() && !deploy.is_empty() => {
@@ -423,46 +428,82 @@ fn main() {
     }
 
     if let Some(test_root) = airdrop_test_root {
-        if test_root == cli_root.as_deref().unwrap_or("") {
+        if test_root.eq_ignore_ascii_case(cli_root.as_deref().unwrap_or("")) {
             eprintln!("      ✅ Test merkle root matches");
         } else {
             eprintln!("      ⚠️  Test merkle root differs from CLI constant (may be intentional for tests)");
         }
     }
 
-    // ── Check 3: Constants consistency ───────────────────────────────
-    eprintln!("[3/8] Checking constants consistency...");
-    let cli_deadline =
-        extract_constant_value(&root.join("cli/src/constants.rs"), "CLAIM_DEADLINE: u64");
-    let cli_claim_amount =
-        extract_constant_value(&root.join("cli/src/constants.rs"), "CLAIM_AMOUNT: u64");
-    let cli_max_claims =
-        extract_constant_value(&root.join("cli/src/constants.rs"), "MAX_CLAIMS: u64");
+    // ── Check 3: Constants consistency (CLI ↔ Contracts) ─────────────
+    eprintln!("[3/8] Checking constants consistency (CLI ↔ contracts)...");
+    let constants_path = root.join("cli/src/constants.rs");
+    let airdrop_sol_path = root.join("contracts/src/ZKMAirdrop.sol");
+    let cli_deadline = extract_constant_value(&constants_path, "CLAIM_DEADLINE: u64");
+    let cli_claim_amount = extract_constant_value(&constants_path, "CLAIM_AMOUNT: u64");
+    let cli_max_claims = extract_constant_value(&constants_path, "MAX_CLAIMS: u64");
+    let cli_chain_id = extract_constant_value(&constants_path, "CHAIN_ID: u64");
+
+    let sol_deadline = extract_solidity_constant(&airdrop_sol_path, "CLAIM_DEADLINE");
+    let sol_claim_amount = extract_solidity_constant(&airdrop_sol_path, "CLAIM_AMOUNT");
+    let sol_max_claims = extract_solidity_constant(&airdrop_sol_path, "MAX_CLAIMS");
 
     let mut constants_ok = true;
-    if let Some(ref d) = cli_deadline {
-        let clean = d.replace('_', "");
-        if clean != "1798761600" {
-            eprintln!("      ⚠️  CLAIM_DEADLINE = {} (expected 1798761600)", d);
+    match (cli_deadline.as_deref(), sol_deadline.as_deref()) {
+        (Some(c), Some(s)) => {
+            let cc = c.replace('_', "");
+            let sc = s.replace('_', "");
+            if cc != "1798761600" || cc != sc {
+                eprintln!("      ❌ CLAIM_DEADLINE mismatch: CLI={c} vs Sol={s} (expected 1798761600)");
+                constants_ok = false;
+            }
+        }
+        _ => {
+            eprintln!("      ❌ Failed to extract CLAIM_DEADLINE from CLI or ZKMAirdrop.sol");
             constants_ok = false;
         }
     }
-    if let Some(ref a) = cli_claim_amount {
-        let clean = a.replace('_', "");
-        if clean != "10000" {
-            eprintln!("      ⚠️  CLAIM_AMOUNT = {} (expected 10000)", a);
+    match (cli_claim_amount.as_deref(), sol_claim_amount.as_deref()) {
+        (Some(c), Some(s)) => {
+            let cc = c.replace('_', "");
+            let sc = s.replace('_', "");
+            if cc != "10000" || sc != format!("{cc}e18") {
+                eprintln!("      ❌ CLAIM_AMOUNT mismatch: CLI={c} vs Sol={s} (expected 10000 / 10000e18)");
+                constants_ok = false;
+            }
+        }
+        _ => {
+            eprintln!("      ❌ Failed to extract CLAIM_AMOUNT from CLI or ZKMAirdrop.sol");
             constants_ok = false;
         }
     }
-    if let Some(ref c) = cli_max_claims {
-        let clean = c.replace('_', "");
-        if clean != "1000000" {
-            eprintln!("      ⚠️  MAX_CLAIMS = {} (expected 1000000)", c);
+    match (cli_max_claims.as_deref(), sol_max_claims.as_deref()) {
+        (Some(c), Some(s)) => {
+            let cc = c.replace('_', "");
+            let sc = s.replace('_', "");
+            if cc != "1000000" || cc != sc {
+                eprintln!("      ❌ MAX_CLAIMS mismatch: CLI={c} vs Sol={s} (expected 1000000)");
+                constants_ok = false;
+            }
+        }
+        _ => {
+            eprintln!("      ❌ Failed to extract MAX_CLAIMS from CLI or ZKMAirdrop.sol");
+            constants_ok = false;
+        }
+    }
+    match cli_chain_id.as_deref() {
+        Some(c) if c.replace('_', "") == "8453" => {}
+        Some(c) => {
+            eprintln!("      ❌ CHAIN_ID = {c} (expected 8453)");
+            constants_ok = false;
+        }
+        None => {
+            eprintln!("      ❌ Failed to extract CHAIN_ID from cli/src/constants.rs");
             constants_ok = false;
         }
     }
     if constants_ok {
-        eprintln!("      ✅ CLI constants consistent");
+        eprintln!("      ✅ CLI & ZKMAirdrop.sol constants consistent");
         passed += 1;
     } else {
         failed += 1;
@@ -471,18 +512,30 @@ fn main() {
     // ── Check 4: No placeholder values (besides VK) ──────────────────
     eprintln!("[4/8] Checking for placeholder values...");
     let mut placeholder_found = false;
-    if let Ok(content) = std::fs::read_to_string(root.join("cli/src/constants.rs")) {
-        if content.contains("0x000000000000000000000000000000000000dEaD") {
-            eprintln!("      ⚠️  AIRDROP_CONTRACT is still placeholder (0x...dEaD)");
-            eprintln!("         Update after deployment");
-            placeholder_found = true;
+    let mut placeholder_read_err = false;
+    match std::fs::read_to_string(&constants_path) {
+        Ok(content) => {
+            let lower = content.to_lowercase();
+            if lower.contains("0x000000000000000000000000000000000000dead")
+                || lower.contains("0x0000000000000000000000000000000000000000")
+            {
+                eprintln!("      ⚠️  AIRDROP_CONTRACT is still placeholder (0x...dEaD / 0x0)");
+                eprintln!("         Update after deployment");
+                placeholder_found = true;
+            }
+            if content.contains("TODO") {
+                eprintln!("      ⚠️  TODO comments found in constants.rs");
+                placeholder_found = true;
+            }
         }
-        if content.contains("TODO") {
-            eprintln!("      ⚠️  TODO comments found in constants.rs");
-            placeholder_found = true;
+        Err(e) => {
+            eprintln!("      ❌ Failed to read cli/src/constants.rs: {e}");
+            placeholder_read_err = true;
         }
     }
-    if placeholder_found {
+    if placeholder_read_err {
+        failed += 1;
+    } else if placeholder_found {
         eprintln!(
             "      ⚠️  Placeholders found (expected before deployment, must fix before mainnet)"
         );
@@ -496,29 +549,47 @@ fn main() {
     }
 
     // ── Check 5: Cargo clippy ────────────────────────────────────────
-    eprintln!("[5/8] Running cargo clippy...");
-    let clippy_output = std::process::Command::new("cargo")
-        .args(["clippy", "--workspace", "--", "-D", "warnings"])
+    eprintln!("[5/8] Running cargo clippy (workspace + monitoring)...");
+    let clippy_ws = std::process::Command::new("cargo")
+        .args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])
         .current_dir(&root)
         .output();
-    match clippy_output {
-        Ok(output) if output.status.success() => {
-            eprintln!("      ✅ Cargo clippy clean");
+    let clippy_mon = std::process::Command::new("cargo")
+        .args([
+            "clippy",
+            "-p",
+            "zkmist-tools",
+            "--features",
+            "monitoring",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .current_dir(&root)
+        .output();
+    match (clippy_ws, clippy_mon) {
+        (Ok(o1), Ok(o2)) if o1.status.success() && o2.status.success() => {
+            eprintln!("      ✅ Cargo clippy clean (including monitoring feature)");
             passed += 1;
         }
-        Ok(output) => {
+        (Ok(o1), Ok(o2)) => {
             eprintln!("      ❌ Cargo clippy warnings/errors:");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            for line in stderr
-                .lines()
-                .filter(|l| l.contains("warning") || l.contains("error"))
-                .take(5)
-            {
-                eprintln!("         {}", line);
+            for out in [o1, o2] {
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    for line in stderr
+                        .lines()
+                        .filter(|l| l.contains("warning") || l.contains("error"))
+                        .take(5)
+                    {
+                        eprintln!("         {}", line);
+                    }
+                }
             }
             failed += 1;
         }
-        Err(e) => {
+        (Err(e), _) | (_, Err(e)) => {
             eprintln!("      ⚠️  Could not run cargo clippy: {}", e);
             skipped += 1;
         }
@@ -660,10 +731,14 @@ fn main() {
     //     pre-deploy steps are still pending.
     if failed > 0 {
         eprintln!();
-        eprintln!(
-            "  ❌ NOT READY — {} regression(s) detected (not counting known blockers)",
-            failed
-        );
+        if strict {
+            eprintln!("  ❌ NOT READY — {} check/blocker failure(s) under --strict", failed);
+        } else {
+            eprintln!(
+                "  ❌ NOT READY — {} regression(s) detected (not counting known blockers)",
+                failed
+            );
+        }
         std::process::exit(1);
     }
     if known_blockers > 0 {
@@ -672,10 +747,6 @@ fn main() {
             "  ⚠️  {} known deployment blocker(s) remain (VK regen / SRS pin / post-deploy address).",
             known_blockers
         );
-        if strict {
-            eprintln!("  ❌ Failing under --strict — resolve the blockers before deploying.");
-            std::process::exit(1);
-        }
         eprintln!("  (advisory on PRs; run with --strict to gate the deploy)");
         std::process::exit(0);
     }
@@ -685,36 +756,19 @@ fn main() {
         eprintln!();
         eprintln!("  ✅ All automated checks passed!");
         eprintln!();
-        eprintln!("  Remaining steps before mainnet deployment:");
+        eprintln!("  Remaining / operational checks:");
         eprintln!("    ┌──────────────────────────────────────────────────────────────");
-        eprintln!("    │ CRITICAL (blocks deployment):");
-        eprintln!(
-            "    │ [ ] Re-run the axiom circuit suite (happy-path + negatives + depth-26 @ k=21):"
-        );
-        eprintln!("    │     cargo test -p zkmist-circuits -- --nocapture");
-        eprintln!("    │ [ ] Regenerate Halo2Verifier.axiom.sol if the circuit changed");
-        eprintln!("    │     (circuits/tests/claim_evm_roundtrip.rs: ZKMIST_EMIT_VERIFIER + ZKMIST_USE_PINNED_SRS)");
-        eprintln!("    │ [ ] Verify VK k-value matches CIRCUIT_K (checked above)");
+        eprintln!("    │ [ ] Re-run the axiom circuit suite (happy-path + negatives + depth-26):");
+        eprintln!("    │     cargo test --release -p zkmist-circuits -- --nocapture");
+        eprintln!("    │ [ ] Regenerate Halo2Verifier.axiom.sol ONLY if the circuit changed");
+        eprintln!("    │     (circuits/tests/claim_evm_roundtrip.rs: ZKMIST_RUN_CLAIM_ROUNDTRIP=1 ZKMIST_USE_PINNED_SRS=1)");
         eprintln!("    │ [ ] Verify VK has non-zero fixed commitments (checked above)");
-        eprintln!("    │ [ ] External security audit of the custom axiom gadgets");
+        eprintln!("    │ [ ] External security audit (not yet performed)");
         eprintln!("    │     → See: circuits/src/{{secp_axiom,keccak_axiom,poseidon_axiom}}.rs");
-        eprintln!("    │       (secp scalar mul is on halo2-ecc's audited chips)");
-        eprintln!("    │ [ ] Testnet deployment on Base Sepolia with full claim flow");
-        eprintln!("    │     → ./scripts/testnet-deploy.sh");
-        eprintln!("    │");
-        eprintln!("    │ HIGH PRIORITY:");
-        eprintln!(
-            "    │ [ ] Generate real proof and validate size (~1376 bytes, axiom SHPLONG @ k=21)"
-        );
+        eprintln!("    │ [ ] Generate real proof and validate size (~1376 bytes, axiom SHPLONK)");
         eprintln!("    │     → cargo run --release -p zkmist-cli -- bench");
-        eprintln!("    │ [ ] Benchmark proving time on reference hardware (<60 sec target)");
-        eprintln!("    │ [ ] Update AIRDROP_CONTRACT in cli/src/constants.rs after deployment");
-        eprintln!("    │ [ ] Set up on-chain monitor: cargo run -p zkmist-tools --bin monitor");
-        eprintln!("    │");
-        eprintln!("    │ RECOMMENDED:");
+        eprintln!("    │ [ ] Run on-chain monitor: cargo run -p zkmist-tools --features monitoring --bin monitor -- <airdrop_address>");
         eprintln!("    │ [ ] Run full E2E test suite: ./scripts/e2e-test.sh");
-        eprintln!("    │ [ ] Set up monitoring/alerting (BaseScan, Tenderly, Dune)");
-        eprintln!("    │ [ ] secp256k1 already on halo2-ecc; audit the remaining custom glue");
         eprintln!("    └──────────────────────────────────────────────────────────────");
     }
 }
@@ -776,14 +830,21 @@ fn extract_solidity_constant(file_path: &Path, const_name: &str) -> Option<Strin
     let content = std::fs::read_to_string(file_path).ok()?;
     for line in content.lines() {
         let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
         if trimmed.contains(const_name) && trimmed.contains("constant") {
             if let Some(idx) = trimmed.find('=') {
-                let val = trimmed[idx + 1..]
-                    .trim()
-                    .trim_end_matches(';')
+                let after_eq = &trimmed[idx + 1..];
+                let val = after_eq
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
                     .trim()
                     .replace("0x", "");
-                return Some(val);
+                if !val.is_empty() {
+                    return Some(val);
+                }
             }
         }
     }
@@ -899,21 +960,24 @@ fn extract_prover_k_from_str(content: &str) -> Option<u32> {
 /// but neither `::new(`, `setup(`, nor `gen_srs(`, so it is correctly NOT
 /// flagged.
 fn uses_random_srs(prover_src: &str) -> bool {
-    let has_random_call = prover_src.lines().any(|line| {
+    let mut has_random_call = false;
+    let mut has_code_dev_srs_gate = false;
+    for line in prover_src.lines() {
         let t = line.trim();
         if t.starts_with("//") {
-            return false;
+            continue;
+        }
+        if t.contains("ZKMIST_DEV_SRS") {
+            has_code_dev_srs_gate = true;
         }
         let uses_setup = t.contains("ParamsKZG") && t.contains("setup(");
         let uses_new = t.contains("Params") && t.contains("::new(");
-        // `gen_srs(` — halo2-base's wrapper around `ParamsKZG::setup`. Match the
-        // CALL (with the opening paren) so a bare `gen_srs` identifier in a
-        // doc/comment-on-same-line or a `use ... gen_srs` import is not flagged
-        // (an import alone generates nothing); only an actual call does.
         let uses_gen_srs = t.contains("gen_srs(");
-        uses_setup || uses_new || uses_gen_srs
-    });
-    has_random_call && !prover_src.contains("ZKMIST_DEV_SRS")
+        if uses_setup || uses_new || uses_gen_srs {
+            has_random_call = true;
+        }
+    }
+    has_random_call && !has_code_dev_srs_gate
 }
 
 /// Extract the most failure-relevant lines from a `cargo test` / `forge test`
@@ -1139,6 +1203,15 @@ mod tests {
     #[test]
     fn test_uses_random_srs_returns_false_on_clean_source() {
         assert!(!uses_random_srs("fn main() {}\n"));
+    }
+
+    #[test]
+    fn test_uses_random_srs_not_bypassed_by_comment_only_dev_srs() {
+        let src = "// ZKMIST_DEV_SRS used to live here\nfn load() { gen_srs(21); }\n";
+        assert!(
+            uses_random_srs(src),
+            "a comment mentioning ZKMIST_DEV_SRS must not exempt an ungated gen_srs() call"
+        );
     }
 
     // ── Parser guards against the real committed prover/constants ────────

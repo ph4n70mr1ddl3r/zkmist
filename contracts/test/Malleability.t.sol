@@ -15,10 +15,10 @@ contract MalleabilityTest is Test {
 
     function setUp() public {
         verifier = new MockHalo2Verifier();
-        
+
         address airdropAddr = computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
         token = new ZKMToken(airdropAddr);
-        
+
         airdrop = new ZKMAirdrop(address(token), address(verifier), bytes32(0));
     }
 
@@ -32,8 +32,19 @@ contract MalleabilityTest is Test {
 
         // Malleable claim
         bytes32 malleableNullifier = bytes32(uint256(nullifier) + F_Q);
-        
+
         vm.expectRevert("Nullifier out of field");
         airdrop.claim(fakeProof, malleableNullifier, recipient);
+    }
+
+    function test_exact_fq_boundary_rejected_and_fq_minus_one_accepted() public {
+        bytes memory fakeProof = new bytes(PROOF_LENGTH);
+        address recipient = address(0xB0B);
+
+        vm.expectRevert("Nullifier out of field");
+        airdrop.claim(fakeProof, bytes32(F_Q), recipient);
+
+        airdrop.claim(fakeProof, bytes32(F_Q - 1), recipient);
+        assertTrue(airdrop.isClaimed(bytes32(F_Q - 1)));
     }
 }

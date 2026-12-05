@@ -15,10 +15,10 @@ The four blocking issues from the production review, current status:
 
 | # | Blocker | Current status |
 |---|---------|----------------|
-| 1 | On-chain verifier was a non-functional placeholder (all-zero VK) | **RESOLVED.** `contracts/src/Halo2Verifier.axiom.sol` is the real snark-verifier-generated axiom verifier (a `fallback` contract ending in a BN254 ecPairing precompile call `0x8`, 565 non-zero VK constants). Emitted by `circuits/tests/claim_evm_roundtrip.rs` under `ZKMIST_EMIT_VERIFIER` + `ZKMIST_USE_PINNED_SRS`, at circuit **k=21** against the pinned SRS. Readiness checks `[1/8]` + `[1b/8]` are green. |
+| 1 | On-chain verifier was a non-functional placeholder (all-zero VK) | **RESOLVED.** `contracts/src/Halo2Verifier.axiom.sol` is the real snark-verifier-generated axiom verifier (a `fallback` contract ending in a BN254 ecPairing precompile call `0x8`, 571 non-zero VK constants). Emitted by `circuits/tests/claim_evm_roundtrip.rs` under `ZKMIST_RUN_CLAIM_ROUNDTRIP=1` + `ZKMIST_EMIT_VERIFIER` + `ZKMIST_USE_PINNED_SRS=1`, against the pinned `k=23` SRS (`k=21` advice columns on the `k=23` Plonk domain). Readiness checks `[1/8]` + `[1b/8]` are green. |
 | 2 | KZG SRS not pinned → forgeable random SRS | **RESOLVED.** `KZG_SRS_SHA256` / `KZG_SRS_URL` (`cli/src/constants.rs`) pin the PSE perpetual-powers-of-tau **k=23** file (universal; `srs_k ≥ circuit_k`). Provenance is byte-confirmed against the public beaconed ceremony transcript by `tools/src/verify_srs_from_ptau.rs`. Readiness `[1c/8]` (no random SRS) + `[1d/8]` (pinned) are green. |
 | 3 | secp256k1 non-native arithmetic was hand-rolled & unaudited | **Mostly resolved.** The hand-rolled PSE `secp256k1.rs` is replaced by `secp_axiom.rs`, built on **halo2-ecc's audited chips** (`FpChip` / `EccChip::fixed_base_scalar_mult` / `ProperCrtUint`). Remaining custom surface to audit: the pubkey **byte-bridge** (`field_point_to_le_bytes`), the Keccak-256 chip, the Poseidon/Merkle gadgets, and the three-pillar (secp↔Keccak-address↔nullifier) wiring. **Still needs an external audit.** |
-| 4 | No real proof has verified on-chain; no testnet | **Resolved for mainnet (with a deviation).** The Rust prover generates valid real-KZG proofs (`test_axiom_claim_real_kzg_roundtrip` passes at k=21), the revm EVM round-trip (`test_claim_circuit_evm_roundtrip`) passes at **304,591 gas** (measured — [docs/benchmarks.md](./docs/benchmarks.md)), and **real claims have succeeded on Base mainnet** since 2026-07-06 ([DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)). The committed-verifier on-chain gate (`contracts/test/ZKM.realroundtrip.t.sol`) remains **opt-in** (`RUN_REAL_ROUNDTRIP=1`) with an intentionally-uncommitted fixture. **No testnet deployment was ever made** — mainnet was the first network (see the deviation note in the header). |
+| 4 | No real proof has verified on-chain; no testnet | **Resolved for mainnet (with a deviation).** The Rust prover generates valid real-KZG proofs (`test_axiom_claim_real_kzg_roundtrip` passes at `k=21`), the revm EVM round-trip (`test_claim_circuit_evm_roundtrip`) passes (**304,591** verifier-only gas; **360,653** `ZKMAirdrop.claim()` execution gas / **~404k** total tx gas — [docs/benchmarks.md](./docs/benchmarks.md)), and **real claims have succeeded on Base mainnet** since 2026-07-06 ([DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)). The committed-verifier on-chain gate (`contracts/test/ZKM.realroundtrip.t.sol`) remains **opt-in** (`RUN_REAL_ROUNDTRIP=1`) with an intentionally-uncommitted fixture. **No testnet deployment was ever made** — mainnet was the first network (see the deviation note in the header). |
 
 > **Bottom line:** the contracts are **LIVE and immutable**. Open work:
 > external audit (Phase 1 — the only soundness blocker) and standing
@@ -105,9 +105,9 @@ Halo2-KZG commits against a Structured Reference String. A self-generated SRS
 and can forge any proof. Mainnet MUST use the public PSE perpetual
 powers-of-tau ceremony SRS.
 
-1. **Obtain** the PSE halo2 KZG params file at k ≥ 23 (≈hundreds of MB). Source:
+1. **Obtain** the PSE halo2 KZG params file at k=23 (`1,073,742,084` bytes = `1.00 GiB`, universal BN254/KZG ceremony transcript). Source:
    https://github.com/privacy-scaling-explorations/perpetualpowersoftau
-   (download the halo2-format params for the BN254/KZG ceremony, k ≥ 23).
+   (confirmed against the beaconed ceremony transcript via `tools/src/verify_srs_from_ptau.rs`).
 2. **Independently verify** its SHA-256 against the community-published digest
    (do not trust a single source — cross-check the PSE repo, mirrors, and any
    audit report). See `docs/kzg-srs.md`.
@@ -125,8 +125,9 @@ powers-of-tau ceremony SRS.
 pinned file (no `ZKMIST_DEV_SRS` fallback) when generating a proof.
 
 > The same pinned SRS file MUST also be fed to the verifier generator
-> (Phase 3, `--params-file`). The VK's commitments are SRS-dependent; if the
-> prover's SRS and the generator's SRS differ, every honest proof is rejected.
+> (Phase 3, via `ZKMIST_USE_PINNED_SRS=1` / `ZKMIST_SRS_FILE`). The VK's commitments
+> are SRS-dependent; if the prover's SRS and the generator's SRS (or Plonk domain)
+> differ, every honest proof is rejected.
 
 ---
 
@@ -135,20 +136,24 @@ pinned file (no `ZKMIST_DEV_SRS` fallback) when generating a proof.
 > **✅ DONE.** `contracts/src/Halo2Verifier.axiom.sol` is the **real**
 > snark-verifier-generated axiom verifier — a `fallback` contract whose final
 > gate is a BN254 pairing-precompile call (`staticcall(gas(), 0x8, …)`), with
-> 565 non-zero VK `mstore` constants. It was emitted against the **pinned**
-> ceremony SRS (its header carries the `PINNED-SRS VERIFIER` banner, not the
-> `DEV-SRS WIRING-ONLY` one). Circuit **k=21**; the SRS is k=23 (universal,
-> `srs_k ≥ circuit_k`). Readiness `[1/8]` (pairing gate present) + `[1b/8]`
+> 571 non-zero VK `mstore` constants. It was emitted against the **pinned**
+> `k=23` ceremony SRS (its header carries the `PINNED-SRS VERIFIER` banner, not the
+> `DEV-SRS WIRING-ONLY` one). Advice columns are shaped for `k=21`, while the
+> deployed verifier runs on the `k=23` Plonk domain (`params-k23.bin` without downsize).
+> Readiness `[1/8]` (pairing gate present) + `[1b/8]`
 > (real VK data) are green. **No action is needed unless the circuit changes.**
 
 The verifier is generated by `circuits/tests/claim_evm_roundtrip.rs`
-(`test_claim_circuit_evm_roundtrip`). Generation is env-var-gated so an
-ordinary test run never silently overwrites the committed verifier:
+(`test_claim_circuit_evm_roundtrip`). Execution and emission are env-var-gated so
+an ordinary test run never runs heavy real-KZG proving or silently overwrites the
+committed verifier:
 
 | env var | effect |
 |---|---|
+| `ZKMIST_RUN_CLAIM_ROUNDTRIP=1` | required to run `test_claim_circuit_evm_roundtrip` (otherwise the test skips fast) |
 | `ZKMIST_EMIT_VERIFIER=<path>` | write the generated `.sol` to `<path>` (otherwise the verifier is built only in-memory for the revm round-trip) |
 | `ZKMIST_USE_PINNED_SRS=1` | prove/emit against the **pinned** PSE ceremony SRS (`PINNED-SRS VERIFIER` banner). Unset ⇒ toxic-waste `gen_srs` (`DEV-SRS WIRING-ONLY` banner — wiring-valid, **not** mainnet-sound) |
+| `ZKMIST_SRS_FILE=<path>` | optional override path to the pinned `k=23` PSE SRS file (`params-k23.bin`) when using `ZKMIST_USE_PINNED_SRS=1` |
 
 ### Regenerating the verifier (only if the circuit changes)
 
@@ -158,8 +163,10 @@ lands on-chain.
 ```bash
 # Emit against the PINNED ceremony SRS — the only mode that produces a
 # mainnet-sound verifier.
+ZKMIST_RUN_CLAIM_ROUNDTRIP=1 \
 ZKMIST_EMIT_VERIFIER=contracts/src/Halo2Verifier.axiom.sol \
 ZKMIST_USE_PINNED_SRS=1 \
+ZKMIST_SRS_FILE=~/.zkmist/cache/v2_axiom_srs.bin \
 cargo test --release -p zkmist-circuits test_claim_circuit_evm_roundtrip -- --nocapture
 ```
 
@@ -194,13 +201,16 @@ anvil --fork-url https://mainnet.base.org &
 cd contracts && forge script script/Deploy.s.sol --rpc-url http://127.0.0.1:8545 --broadcast
 
 # 3. Generate a real Halo2 proof (against the pinned SRS)
-ZKMIST_DEV_SRS=0  # ensure the pinned SRS is used, not a random one
+unset ZKMIST_DEV_SRS  # ensure the pinned SRS is used, not a random one
 cargo run --release -p zkmist-cli --bin zkmist -- prove   # interactive
 
 # 4. Submit the proof to the locally-deployed ZKMAirdrop
+PROOF_JSON="$(ls -t ~/.zkmist/proofs/zkmist_proof_*.json | head -n1)"
 cast send <AIRDROP_ADDR> "claim(bytes,bytes32,address)" \
-    $(cat ~/.zkmist/proofs/zkmist_proof_*.json | jq -r '.proof' ...) \
-    <nullifier> <recipient> --rpc-url http://127.0.0.1:8545 --private-key 0x...
+    "0x$(jq -r '.proof' "$PROOF_JSON")" \
+    "0x$(jq -r '.nullifier' "$PROOF_JSON")" \
+    "0x$(jq -r '.recipient' "$PROOF_JSON")" \
+    --rpc-url http://127.0.0.1:8545 --private-key 0x...
 
 # 5. Assert the claim minted 10,000 ZKM
 cast call <TOKEN_ADDR> "balanceOf(address)(uint256)" <recipient> --rpc-url http://127.0.0.1:8545
@@ -224,7 +234,7 @@ export PRIVATE_KEY=0x...   # deployer wallet, funded with Base Sepolia ETH
 ```
 
 The script deploys, verifies contracts on Basescan, and prints addresses.
-Update `AIRDROP_CONTRACT` and `TOKEN_CONTRACT` in `cli/src/constants.rs`.
+Update `AIRDROP_CONTRACT` in `cli/src/constants.rs`.
 
 Run a full real claim on testnet end-to-end (the `--full` path):
 ```bash
@@ -249,11 +259,11 @@ For a future redeploy (only after Phases 0–5 are green AND the audit report
 has no open Critical/High findings):
 
 ```bash
-cd contracts
-./scripts/mainnet-deploy.sh   # readiness gate + chain-id guard + typed confirmation
+# From the repository root:
+CONFIRM_MAINNET_DEPLOY=yes ./scripts/mainnet-deploy.sh   # readiness gate + chain-id guard + typed confirmation
 ```
 
-Then update `AIRDROP_CONTRACT` / `TOKEN_CONTRACT` in `cli/src/constants.rs`,
+Then update `AIRDROP_CONTRACT` in `cli/src/constants.rs`,
 rebuild the CLI, cut a release, publish the eligibility list to GitHub
 Releases with per-file SHA-256 (the CLI verifies these against the hardcoded
 Merkle root on `zkmist fetch`), and append the new deployment to
@@ -270,10 +280,10 @@ cargo run -p zkmist-tools --features monitoring --bin monitor -- \
     <AIRDROP_ADDR> --rpc https://mainnet.base.org --interval 60
 ```
 
-Alert on: claims/hour > 10,000 (surge), `totalSupply() != totalClaims × 10_000e18`
-(supply anomaly), any `"Already claimed"` revert (nullifier collision — should
-never happen, see the birthday-bound analysis in SECURITY.md). See SECURITY.md
-"Post-Deployment Monitoring" for the full metric table.
+Alert on: claims/hour > 10,000 (surge), `totalSupply() > totalClaims × 10_000e18`
+(over-mint / supply anomaly — note `totalSupply() < totalClaims × 10_000e18` is
+expected whenever holders call `ZKMToken.burn`), or unexpected deployment/cap
+anomalies. See [SECURITY.md](./SECURITY.md) "Post-Deployment Monitoring" for the full metric table.
 
 ---
 
@@ -283,10 +293,10 @@ never happen, see the birthday-bound analysis in SECURITY.md). See SECURITY.md
 [x] Phase 0  — axiom circuit suite green (happy-path + 4 negatives + depth-26 @ k=21)
 [ ] Phase 1  — external audit (secp byte-bridge, Keccak, Poseidon/Merkle, wiring)  ← OPEN SOUNDNESS ITEM
 [x] Phase 2  — PSE SRS pinned + provenance confirmed; readiness [1c/8]+[1d/8] green
-[x] Phase 3  — Halo2Verifier.axiom.sol is the real pinned-SRS axiom verifier (k=21); byte-pinned [1f/8]
-[x] Phase 4  — real-KZG → on-chain verifier round-trip green (304,591 gas, docs/benchmarks.md)
+[x] Phase 3  — Halo2Verifier.axiom.sol is the real pinned-SRS axiom verifier (k=21 advice / k=23 domain); byte-pinned [1f/8]
+[x] Phase 4  — real-KZG → on-chain verifier round-trip green (304,591 verifier-only / 360,653 claim execution gas, docs/benchmarks.md)
 [–] Phase 5  — SKIPPED (mainnet was first — documented deviation; script kept for redeploys)
-[x] Phase 6  — mainnet deployed 2026-07-06 + Basescan-verified; CLI constants updated (DEPLOYMENT_RECORD.md)
+[x] Phase 6  — mainnet deployed 2026-07-06; CLI constants updated (DEPLOYMENT_RECORD.md)
 [ ] Phase 7  — monitor running; alerts configured
 ```
 

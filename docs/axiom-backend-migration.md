@@ -1,6 +1,15 @@
 # Axiom backend migration (halo2-ecc + halo2-base) — production-ready on a 32 GB machine
 
-> **Goal:** migrate ZKMist's entire circuit stack from the PSE halo2 backend to
+> **HISTORICAL — MIGRATION COMPLETED (live on Base mainnet since 2026-07-06).**
+> This document is preserved as the engineering log of the July 2026 migration
+> from the PSE halo2 backend to Axiom's stack (`halo2-base` / `halo2-ecc` /
+> `snark-verifier-sdk`). Production deployment details live in
+> [DEPLOYMENT_RECORD.md](../DEPLOYMENT_RECORD.md), [STATUS.md](../STATUS.md),
+> and [benchmarks.md](./benchmarks.md) (notably: advice columns use `k=21`
+> `~1.69M` cells while the deployed verifier and pinned ceremony SRS run on the
+> `k=23` Plonk domain without downsizing).
+>
+> **Original migration goal:** migrate ZKMist's entire circuit stack from the PSE halo2 backend to
 > the **axiom** halo2 stack (`halo2-axiom` + `halo2curves-axiom` + `halo2-base`
 > + `halo2-ecc`). This is the one path that delivers all three production wins
 > at once: **k=18 (~1 GiB proving — fits any machine, including 32 GB and
@@ -228,7 +237,7 @@ The derived address matches the Phase-2 secp byte-bridge test (`0xbc6d…a466`).
 This is the capability halo2wrong could not provide and the reason the axiom
 migration was chosen — now proven end-to-end in-circuit.
 
-### 11.5 Claim circuit + full soundness — `circuits/src/claim_axiom.rs`
+### 11.4 Claim circuit + full soundness — `circuits/src/claim_axiom.rs`
 
 `prove_claim` wires every gadget into one `Context`-eDSL circuit proving a valid
 claim: `privkey·G → keccak → address → poseidon(address)=leaf → Merkle proof →
@@ -249,9 +258,9 @@ The `K<n` proof is also covered in isolation by fast tests in
 poseidon / secp / keccak / address-bridge / merkle / nullifier / claim) is
 green; the PSE stack is untouched.
 
-**→ Phase 3 circuit work is complete.** What remains is productionization:
+**→ Phase 3 circuit work is complete.** Historical pre-completion planning notes below (§11.4 original draft):
 
-### 11.4 Remaining Phase 3 work
+#### Original pre-completion checklist & sizing notes (resolved in §§12–16)
 
 Rewrite `ZKMistV2Claim` in the `Context` eDSL wiring secp + keccak + poseidon +
 merkle + nullifier, with the three bindings from

@@ -8,7 +8,8 @@ pub struct ProofFile {
     /// Schema version (2 = Halo2-KZG).
     pub version: u64,
     /// Proof file format version (independent of `version` which is the
-    /// overall schema version).
+    /// overall schema version). Missing values default to `0` so legacy V1
+    /// files cannot silently pass V2 validation.
     #[serde(default = "default_proof_format_version")]
     pub proof_format_version: u64,
     /// Hex-encoded Halo2-KZG proof bytes.
@@ -31,10 +32,8 @@ pub struct ProofFile {
     pub receipt_hex: Option<String>,
 }
 
-use crate::PROOF_FORMAT_VERSION;
-
 fn default_proof_format_version() -> u64 {
-    PROOF_FORMAT_VERSION
+    0
 }
 
 #[derive(Serialize, Deserialize)]

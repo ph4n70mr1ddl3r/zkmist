@@ -61,7 +61,10 @@ contract ZKMV2E2ETest is Test {
         ZKMAirdrop a = new ZKMAirdrop(address(t), address(verifier), MERKLE_ROOT);
 
         bytes memory fakeProof = new bytes(PROOF_LENGTH);
-        bytes32 nullifier = bytes32(uint256(keccak256("test_nullifier")) % 21888242871839275222246405745257275088548364400416034343698204186575808495617);
+        bytes32 nullifier = bytes32(
+            uint256(keccak256("test_nullifier"))
+                % 21888242871839275222246405745257275088548364400416034343698204186575808495617
+        );
         address recipient = address(0xB0B);
 
         a.claim(fakeProof, nullifier, recipient);
@@ -76,7 +79,10 @@ contract ZKMV2E2ETest is Test {
         ZKMAirdrop a = new ZKMAirdrop(address(t), address(verifier), MERKLE_ROOT);
 
         bytes memory fakeProof = new bytes(PROOF_LENGTH);
-        bytes32 nullifier = bytes32(uint256(keccak256("test_nullifier")) % 21888242871839275222246405745257275088548364400416034343698204186575808495617);
+        bytes32 nullifier = bytes32(
+            uint256(keccak256("test_nullifier"))
+                % 21888242871839275222246405745257275088548364400416034343698204186575808495617
+        );
         address recipient = address(0xB0B);
 
         a.claim(fakeProof, nullifier, recipient);
@@ -91,7 +97,10 @@ contract ZKMV2E2ETest is Test {
         ZKMAirdrop a = new ZKMAirdrop(address(t), address(verifier), MERKLE_ROOT);
 
         bytes memory fakeProof = new bytes(PROOF_LENGTH);
-        bytes32 nullifier = bytes32(uint256(keccak256("test_nullifier")) % 21888242871839275222246405745257275088548364400416034343698204186575808495617);
+        bytes32 nullifier = bytes32(
+            uint256(keccak256("test_nullifier"))
+                % 21888242871839275222246405745257275088548364400416034343698204186575808495617
+        );
 
         vm.expectRevert("Recipient cannot be zero");
         a.claim(fakeProof, nullifier, address(0));
@@ -144,14 +153,23 @@ contract ZKMV2E2ETest is Test {
         ZKMToken t = new ZKMToken(predictedAirdrop);
         ZKMAirdrop a = new ZKMAirdrop(address(t), address(verifier), MERKLE_ROOT);
 
-        // Warp past the deadline (2027-01-01)
-        vm.warp(1_798_761_601);
-
         bytes memory fakeProof = new bytes(PROOF_LENGTH);
-        bytes32 nullifier = bytes32(uint256(keccak256("test_nullifier")) % 21888242871839275222246405745257275088548364400416034343698204186575808495617);
+        bytes32 nullifier = bytes32(
+            uint256(keccak256("test_nullifier"))
+                % 21888242871839275222246405745257275088548364400416034343698204186575808495617
+        );
 
+        // Exact deadline boundary (`block.timestamp < CLAIM_DEADLINE`):
+        // CLAIM_DEADLINE itself is rejected; CLAIM_DEADLINE - 1 is accepted.
+        vm.warp(a.CLAIM_DEADLINE());
+        assertFalse(a.isClaimWindowOpen());
         vm.expectRevert("Claim period ended");
         a.claim(fakeProof, nullifier, address(0xB0B));
+
+        vm.warp(a.CLAIM_DEADLINE() - 1);
+        assertTrue(a.isClaimWindowOpen());
+        a.claim(fakeProof, nullifier, address(0xB0B));
+        assertEq(t.balanceOf(address(0xB0B)), 10_000e18);
     }
 
     // ── Max claims cap test ─────────────────────────────────────────────
@@ -161,18 +179,21 @@ contract ZKMV2E2ETest is Test {
         ZKMToken t = new ZKMToken(predictedAirdrop);
         ZKMAirdrop a = new ZKMAirdrop(address(t), address(verifier), MERKLE_ROOT);
 
-        // Claim 5 times to verify the flow works
+        // Advance near the cap, perform the final 5 claims, and verify window closes at MAX_CLAIMS.
+        vm.store(address(a), bytes32(uint256(0)), bytes32(a.MAX_CLAIMS() - 5));
+        assertTrue(a.isClaimWindowOpen());
+        assertEq(a.claimsRemaining(), 5);
+
         for (uint256 i = 0; i < 5; i++) {
-            // Make one claim
             bytes memory fakeProof = new bytes(PROOF_LENGTH);
             bytes32 nullifier = bytes32(uint256(i + 1));
             address recipient = address(uint160(i + 1));
             a.claim(fakeProof, nullifier, recipient);
         }
 
-        assertEq(a.totalClaims(), 5);
-        assertTrue(a.isClaimWindowOpen());
-        assertEq(a.claimsRemaining(), 999_995);
+        assertEq(a.totalClaims(), a.MAX_CLAIMS());
+        assertFalse(a.isClaimWindowOpen());
+        assertEq(a.claimsRemaining(), 0);
     }
 
     /// Single claim mints CLAIM_AMOUNT and increments totalClaims (formerly

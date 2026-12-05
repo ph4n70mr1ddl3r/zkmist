@@ -15,7 +15,6 @@ contract ZKMV2Test is Test {
 
     address constant MINTER = address(0x1);
     MockHalo2Verifier public verifier;
-    address constant VERIFIER_ADDR = address(0x2);
     bytes32 constant MERKLE_ROOT = 0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0ba;
 
     function setUp() public {
@@ -145,6 +144,18 @@ contract ZKMV2Test is Test {
 
     function test_airdrop_constants() public {
         airdrop = new ZKMAirdrop(address(token), address(verifier), MERKLE_ROOT);
+        assertEq(airdrop.CLAIM_AMOUNT(), 10_000e18);
+        assertEq(airdrop.MAX_CLAIMS(), 1_000_000);
+        assertEq(airdrop.CLAIM_DEADLINE(), 1_798_761_600);
+        assertEq(airdrop.merkleRoot(), MERKLE_ROOT);
+    }
+
+    function test_airdrop_constructor_rejects_zero_addresses() public {
+        vm.expectRevert("Zero address");
+        new ZKMAirdrop(address(0), address(verifier), MERKLE_ROOT);
+
+        vm.expectRevert("Zero address");
+        new ZKMAirdrop(address(token), address(0), MERKLE_ROOT);
     }
 
     function test_airdrop_claim_rejects_zero_recipient() public {
@@ -165,16 +176,17 @@ contract ZKMV2Test is Test {
     // ── Deployment ordering test ─────────────────────────────────────────
 
     function test_deploy_ordering() public {
-        // Simulate CREATE nonce prediction:
-        // 1. Deploy token (minter = predicted airdrop address)
-        // 2. Deploy airdrop (token, verifier, root)
-
-        // For testing, just verify the constructor chain works
-        ZKMToken t = new ZKMToken(address(0x100));
-        ZKMAirdrop a = new ZKMAirdrop(address(t), address(verifier), MERKLE_ROOT);
+        // Simulate CREATE nonce prediction matching Deploy.s.sol:
+        // 1. Capture nonce before deployments
+        // 2. Deploy verifier (nonce), token with minter = nonce+2, airdrop (nonce+2)
+        uint256 startNonce = vm.getNonce(address(this));
+        address predictedAirdrop = vm.computeCreateAddress(address(this), startNonce + 2);
+        MockHalo2Verifier v = new MockHalo2Verifier();
+        ZKMToken t = new ZKMToken(predictedAirdrop);
+        ZKMAirdrop a = new ZKMAirdrop(address(t), address(v), MERKLE_ROOT);
 
         assertEq(address(a.token()), address(t));
-        assertEq(t.minter(), address(0x100));
+        assertEq(t.minter(), address(a));
     }
 
     receive() external payable {}

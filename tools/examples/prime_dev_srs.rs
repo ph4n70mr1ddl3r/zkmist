@@ -1,7 +1,7 @@
 //! One-shot dev SRS primer for the PSE-format SRS tooling self-test.
 //!
 //! Generates a PSE `ParamsKZG::setup(k)` (a RANDOM, FORGEABLE SRS) and writes
-//! it to `~/.zkmist/cache/v2_params_k{k}.bin`. `scripts/fetch-pse-srs.sh` uses
+//! it to `~/.zkmist/cache/dev_params_k{k}.bin`. `scripts/fetch-pse-srs.sh` uses
 //! this in SELF-TEST mode to exercise the `verify-srs` / `truncate-srs`
 //! plumbing against a small synthetic file without needing the real ceremony
 //! transcript.
@@ -29,7 +29,7 @@ fn main() {
         .join(".zkmist")
         .join("cache");
     std::fs::create_dir_all(&dir).expect("create cache dir");
-    let path = dir.join(format!("v2_params_k{}.bin", k));
+    let path = dir.join(format!("dev_params_k{}.bin", k));
 
     if path.exists() {
         eprintln!(
@@ -52,11 +52,13 @@ fn main() {
     let built = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = built.clone();
     let hb = std::thread::spawn(move || {
-        let mut secs = 0u64;
+        let mut ticks = 0u64;
         while !done.load(std::sync::atomic::Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_secs(15));
-            secs += 15;
-            eprintln!("   ...still generating ({}s elapsed)", secs);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            ticks += 1;
+            if ticks.is_multiple_of(75) {
+                eprintln!("   ...still generating ({}s elapsed)", ticks / 5);
+            }
         }
     });
 
@@ -73,6 +75,8 @@ fn main() {
     let f = std::fs::File::create(&path).expect("create cache file");
     let mut w = std::io::BufWriter::new(f);
     params.write(&mut w).expect("write params");
+    use std::io::Write as _;
+    w.flush().expect("flush params");
     eprintln!(
         "✅ done (k={}, {:.1}s, {:.0} MiB)",
         k,

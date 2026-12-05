@@ -4851,7 +4851,7 @@ dependencies = [
 [[package]]
 name = "snark-verifier"
 version = "0.2.5"
-source = "git+https://github.com/axiom-crypto/snark-verifier.git#bbfcc721d714bea0d44a27c8fc6c4736e73ca853"
+source = "git+https://github.com/axiom-crypto/snark-verifier.git?rev=bbfcc721d714bea0d44a27c8fc6c4736e73ca853#bbfcc721d714bea0d44a27c8fc6c4736e73ca853"
 dependencies = [
  "halo2-base 0.5.3",
  "halo2-ecc 0.5.3",
@@ -4872,7 +4872,7 @@ dependencies = [
 [[package]]
 name = "snark-verifier-sdk"
 version = "0.2.5"
-source = "git+https://github.com/axiom-crypto/snark-verifier.git#bbfcc721d714bea0d44a27c8fc6c4736e73ca853"
+source = "git+https://github.com/axiom-crypto/snark-verifier.git?rev=bbfcc721d714bea0d44a27c8fc6c4736e73ca853#bbfcc721d714bea0d44a27c8fc6c4736e73ca853"
 dependencies = [
  "ark-std 0.3.0",
  "bincode",
@@ -6265,6 +6265,7 @@ dependencies = [
  "num-traits",
  "poseidon-primitives",
  "rand 0.8.6",
+ "sha2 0.10.9",
  "snark-verifier-sdk",
  "tiny-keccak",
  "zkmist-merkle-tree",

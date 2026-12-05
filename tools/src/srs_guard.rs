@@ -1,10 +1,7 @@
 //! OOM guard for untrusted halo2 `ParamsKZG::<Bn256>` reads.
 //!
-//! Shared by the deployer-side SRS tools (`verify-srs`, `truncate-srs`,
-//! `gen-verifier`). It is the direct analog of the prover's
-//! `reject_untrusted_cache_oversized_k` in `cli/src/halo2_prover.rs`, applied
-//! to the tools whose entire job is to inspect an operator-supplied
-//! (downloaded / extracted / otherwise not-yet-trusted) SRS file.
+//! Shared by the deployer-side SRS tools (`verify-srs`, `truncate-srs`).
+//! Prevents OOM-aborting on corrupted headers before `ParamsKZG::read` allocates.
 //!
 //! # The bug
 //!
@@ -56,7 +53,7 @@
 /// see `halo2curves` `derive/curve.rs` `Affine::to_raw_bytes` → `2 * base_size`
 /// with `base = Fq`, 32 B). The full file adds a 4 B `k` header + two 128 B G2
 /// points on top of this, so a legit file is always strictly larger.
-const G1_RAW_POINT_BYTES: usize = 64;
+const G1_RAW_POINT_BYTES: u64 = 64;
 
 /// Core invariant checks for a halo2 `ParamsKZG::<Bn256>` header `k` against a
 /// known file size — the allocator-driving value BEFORE the caller hands the
@@ -93,12 +90,9 @@ pub fn check_params_k(k: u32, file_size: u64, file_label: &str) -> Result<(), St
 
     // Guard 2: the file must be large enough to hold the two `2^k`-point G1
     // vectors its header claims. `128 · 2^k` is the G1 footprint (64 B/point ×
-    // 2 vectors); a legit file is always >= this. k < 32 ⇒ `1<<k <= 2^31`, so
-    // `128 · (1<<k) <= 2^38` fits comfortably in usize on a 64-bit target.
-    let min_g1_bytes = (2 * G1_RAW_POINT_BYTES)
-        .checked_mul(1usize << k)
-        .expect("k < 32 ⇒ 2·64·2^k <= 2^38, no usize overflow on 64-bit");
-    if (file_size as usize) < min_g1_bytes {
+    // 2 vectors); a legit file is always >= this. Computed in u64 for 32-bit portability.
+    let min_g1_bytes = (2 * G1_RAW_POINT_BYTES) << k;
+    if file_size < min_g1_bytes {
         let claimed_g1_points = 2u64 << k; // 2 · 2^k
         return Err(format!(
             "{file_label}: header claims k={k} ({g1_pts} G1 points across the g + \

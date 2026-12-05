@@ -160,8 +160,14 @@ pub fn validate_address_checksum(addr_str: &str) -> Result<[u8; 20], String> {
 pub fn read_private_key() -> Result<[u8; 32], String> {
     eprint!("Private key (hidden): ");
     io::stderr().flush().ok();
-    let input = rpassword::read_password().map_err(|e| format!("Failed to read input: {}", e))?;
-    let hex_str = input.strip_prefix("0x").unwrap_or(&input);
+    let input = zeroize::Zeroizing::new(
+        rpassword::read_password().map_err(|e| format!("Failed to read input: {}", e))?,
+    );
+    let trimmed = input.trim();
+    let hex_str = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     if hex_str.len() != 64 {
         return Err(format!(
             "Invalid private key length: {} hex chars (expected 64)",
@@ -177,19 +183,28 @@ pub fn read_private_key() -> Result<[u8; 32], String> {
 /// Read a hex-encoded private key from a file.
 /// The file should contain a 64-character hex string (with or without 0x prefix).
 ///
-/// ⚠️ Checks that the file has restrictive permissions (not world-readable on Unix).
-/// Ensure the file has restricted permissions (e.g., chmod 600).
+/// ⚠️ Opens the file once and checks metadata on the open handle (closing
+/// stat→open TOCTOU), rejecting world-readable/accessible files on Unix.
 pub fn read_private_key_from_file(path: &str) -> Result<[u8; 32], String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to read key file '{}': {}", path, e))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat key file '{}': {}", path, e))?;
+    if !metadata.is_file() {
+        return Err(format!("Key file '{}' is not a regular file", path));
+    }
+
     // Check file permissions (Unix only).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(path)
-            .map_err(|e| format!("Failed to stat key file '{}': {}", path, e))?;
         let mode = metadata.permissions().mode();
         if mode & 0o007 != 0 {
             return Err(format!(
-                "Key file '{}' is world-readable (mode={:o}). \
+                "Key file '{}' is world-readable/accessible (mode={:o}). \
                  Restrict permissions: chmod 600 {}",
                 path,
                 mode & 0o777,
@@ -198,7 +213,7 @@ pub fn read_private_key_from_file(path: &str) -> Result<[u8; 32], String> {
         }
         if mode & 0o070 != 0 {
             eprintln!(
-                "      ⚠️  WARNING: Key file '{}' is group-readable (mode={:o}). \
+                "      ⚠️  WARNING: Key file '{}' is group-accessible (mode={:o}). \
                  Recommend: chmod 600 {}",
                 path,
                 mode & 0o777,
@@ -207,9 +222,14 @@ pub fn read_private_key_from_file(path: &str) -> Result<[u8; 32], String> {
         }
     }
 
-    let content = std::fs::read_to_string(path)
+    let mut content = zeroize::Zeroizing::new(String::new());
+    file.read_to_string(&mut content)
         .map_err(|e| format!("Failed to read key file '{}': {}", path, e))?;
-    let hex_str = content.trim().strip_prefix("0x").unwrap_or(content.trim());
+    let trimmed = content.trim();
+    let hex_str = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     if hex_str.len() != 64 {
         return Err(format!(
             "Invalid private key length in file: {} hex chars (expected 64)",
@@ -372,12 +392,21 @@ pub fn load_eligibility_list() -> Result<Vec<[u8; 20]>, String> {
         return Err("Eligibility list is empty. No addresses found.".to_string());
     }
 
-    // Validate sorted order (required for binary search in cmd_prove).
-    // An unsorted list would produce false negatives during address lookup.
+    let max_leaves = 1usize << zkmist_merkle_tree::TREE_DEPTH;
+    if addresses.len() > max_leaves {
+        return Err(format!(
+            "Eligibility list has {} addresses, exceeding TREE_DEPTH={} capacity ({}).",
+            addresses.len(),
+            zkmist_merkle_tree::TREE_DEPTH,
+            max_leaves
+        ));
+    }
+
+    // Validate strictly increasing order (no unsorted entries or duplicates).
     for i in 1..addresses.len() {
-        if addresses[i] < addresses[i - 1] {
+        if addresses[i] <= addresses[i - 1] {
             return Err(format!(
-                "Eligibility list is not sorted (violation at index {}). \
+                "Eligibility list is not strictly sorted/unique (violation at index {}). \
                  This could indicate a corrupted or tampered download. \
                  Run `zkmist fetch` to re-download.",
                 i
@@ -390,15 +419,93 @@ pub fn load_eligibility_list() -> Result<Vec<[u8; 20]>, String> {
 
 // ── Memory-efficient eligibility check ──────────────────────────────────
 
+fn is_header_or_empty(line: &str) -> bool {
+    line.is_empty() || line.starts_with("address") || line.starts_with("qualified")
+}
+
+/// Peek the first and last valid address of a sorted CSV shard without decoding
+/// every intermediate line. Returns `Ok(None)` if the shard has no address rows.
+fn peek_shard_bounds(path: &std::path::Path) -> Result<Option<([u8; 20], [u8; 20])>, String> {
+    use std::io::{BufRead, Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open {}: {}", path.display(), e))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat {}: {}", path.display(), e))?
+        .len();
+
+    let mut first: Option<[u8; 20]> = None;
+    {
+        let reader = std::io::BufReader::new(&file);
+        for line_res in reader.lines() {
+            let line_str = line_res
+                .map_err(|e| format!("Failed to read line from {}: {}", path.display(), e))?;
+            let line = line_str.trim();
+            if is_header_or_empty(line) {
+                continue;
+            }
+            first = Some(parse_address(line)?);
+            break;
+        }
+    }
+
+    let first = match first {
+        Some(a) => a,
+        None => return Ok(None),
+    };
+
+    // Read up to the last 4 KiB to extract the last non-empty address line.
+    let tail_len = len.min(4096);
+    file.seek(SeekFrom::End(-(tail_len as i64)))
+        .map_err(|e| format!("Failed to seek {}: {}", path.display(), e))?;
+    let mut tail = Vec::with_capacity(tail_len as usize);
+    file.read_to_end(&mut tail)
+        .map_err(|e| format!("Failed to read tail of {}: {}", path.display(), e))?;
+    let tail_str = String::from_utf8_lossy(&tail);
+    for line in tail_str.lines().rev() {
+        let trimmed = line.trim();
+        if is_header_or_empty(trimmed) {
+            continue;
+        }
+        let last = parse_address(trimmed)?;
+        return Ok(Some((first, last)));
+    }
+
+    Ok(Some((first, first)))
+}
+
+/// Count address lines in a CSV file quickly without hex-decoding every row.
+fn count_shard_addresses(path: &std::path::Path) -> Result<usize, String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open {}: {}", path.display(), e))?;
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    let mut line = String::new();
+    let mut count = 0usize;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Failed to read line from {}: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if !is_header_or_empty(trimmed) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Check if an address is eligible by searching through CSV files one at a time.
 ///
-/// Unlike `load_eligibility_list` which loads ALL addresses into a single Vec
-/// (~1.2 GB), this function processes one file at a time (~20 MB peak memory)
-/// and uses binary search within each file. Files whose address range doesn't
-/// include the target are loaded but immediately freed.
-///
-/// Returns `Ok(Some(global_index))` if eligible, `Ok(None)` if not.
-/// The global index is the 0-based position across all files (cosmetic, for display).
+/// Peeks only the first and last address of each shard (~O(1) per file), and
+/// only loads/binary-searches the single shard whose `[first, last]` range
+/// encloses `target`. When `manifest.json` is present, verifies every expected
+/// shard exists so an interrupted `zkmist fetch` fails loudly instead of
+/// reporting a false-negative `NOT ELIGIBLE`.
 pub fn check_address_in_files(target: &[u8; 20]) -> Result<Option<usize>, String> {
     let dir = eligibility_dir();
     if !dir.exists() {
@@ -409,13 +516,34 @@ pub fn check_address_in_files(target: &[u8; 20]) -> Result<Option<usize>, String
         ));
     }
 
-    let mut csv_files: Vec<_> = std::fs::read_dir(&dir)
-        .map_err(|e| format!("Failed to read eligibility dir: {}", e))?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "csv"))
-        .map(|e| e.path())
-        .collect();
-    csv_files.sort();
+    let csv_files: Vec<PathBuf> = if let Some(manifest) = load_manifest()? {
+        if !manifest.files.is_empty() {
+            let mut paths = Vec::with_capacity(manifest.files.len());
+            for entry in &manifest.files {
+                let p = dir.join(&entry.file);
+                if !p.exists() {
+                    return Err(format!(
+                        "Eligibility shard '{}' is missing (incomplete download). Run `zkmist fetch` to resume.",
+                        entry.file
+                    ));
+                }
+                paths.push(p);
+            }
+            paths.sort();
+            paths
+        } else {
+            Vec::new()
+        }
+    } else {
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Failed to read eligibility dir: {}", e))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "csv"))
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+        paths
+    };
 
     if csv_files.is_empty() {
         return Err("No CSV files found in eligibility directory. Run `zkmist fetch`.".to_string());
@@ -424,31 +552,39 @@ pub fn check_address_in_files(target: &[u8; 20]) -> Result<Option<usize>, String
     let mut global_offset = 0usize;
 
     for path in &csv_files {
-        let addrs = load_addresses_from_file(path)?;
-
-        if addrs.is_empty() {
+        let Some((first, last)) = peek_shard_bounds(path)? else {
             continue;
+        };
+        if first > last {
+            return Err(format!(
+                "Eligibility shard '{}' is not sorted. Run `zkmist fetch` to re-download.",
+                path.display()
+            ));
         }
 
         // Range check: skip file if target falls outside its address range.
-        // Since files are sorted lexicographically and non-overlapping (enforced
-        // by the eligibility pipeline), this eliminates most files quickly.
-        let first = &addrs[0];
-        let last = &addrs[addrs.len() - 1];
-        if target < first || target > last {
-            global_offset += addrs.len();
+        if *target < first || *target > last {
+            global_offset += count_shard_addresses(path)?;
             continue;
         }
 
-        // Target is within this file's range — binary search.
-        // If not found here, it's not in any file (ranges don't overlap).
+        let addrs = load_addresses_from_file(path)?;
+        for i in 1..addrs.len() {
+            if addrs[i] <= addrs[i - 1] {
+                return Err(format!(
+                    "Eligibility shard '{}' is not strictly sorted/unique (index {}).",
+                    path.display(),
+                    i
+                ));
+            }
+        }
+
         match addrs.binary_search(target) {
             Ok(local_idx) => return Ok(Some(global_offset + local_idx)),
             Err(_) => return Ok(None),
         }
     }
 
-    // Target is before the first file or after the last file.
     Ok(None)
 }
 

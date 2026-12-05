@@ -20,11 +20,11 @@ deployer**.
 > `v2_params_k23.bin` filename in the verifier banner is the legacy cache name;
 > the SHA-256 pin is the binding commitment, not the cache filename.
 >
-> **Sizing:** the pinned SRS is the universal **k=23** ceremony file; it serves
-> the **k=21** axiom claim circuit (`srs_k >= circuit_k` — extra powers are
-> unused). The historical "MUST be exactly k=23" wording referred to the
-> retired PSE-era circuit whose degree was itself 23; the invariant that
-> matters is the `>=` assert in `load_srs_axiom`.
+> **Sizing:** the pinned SRS is the universal **k=23** ceremony file (`1,073,742,084`
+> bytes = `1.00 GiB`). The axiom claim circuit shapes advice columns at **k=21**,
+> while `load_srs_axiom` asserts `srs_k >= circuit_k` and passes the `k=23` `ParamsKZG`
+> without downsizing — so keygen, proving, and the immutable deployed
+> `Halo2Verifier.axiom.sol` all run on the **k=23** Plonk domain.
 
 ---
 
@@ -41,7 +41,7 @@ There are three trust models:
 | Model | Secret τ? | Ceremony? | On-chain cost (per claim) |
 |---|---|---|---|
 | **Trustless** (halo2-IPA / STARK) | none | none | high (~1–3M+ gas, no precompile) |
-| **Universal ceremony** (halo2-KZG + public SRS) | yes, destroyed | once, reused | low (≈305K gas measured — docs/benchmarks.md, `ecPairing`) |
+| **Universal ceremony** (halo2-KZG + public SRS) | yes, destroyed | once, reused | low (**304,591** verifier-only / **360,653** claim execution gas — docs/benchmarks.md, `ecPairing`) |
 | **Self-generated** (`Params::new`) | yes, **1-of-1** | (you alone) | low, but **forgeable by you** |
 
 ZKMist V2 uses halo2-KZG for cheap per-claim verification (the reason V1's
@@ -59,7 +59,7 @@ generating its own, so the trust assumption is *1-of-many-thousands* instead of
 
 The **Ethereum EIP-4844 KZG ceremony** (≈140,000 participants) is the gold
 standard of public trust — but it produced only **2¹² = 4,096 G1 points**,
-sized for blob verification. ZKMist V2's circuit needs **2²³ = 8,388,608**
+sized for blob verification. ZKMist's `k=23` Plonk domain requires up to **2²³ = 8,388,608**
 points (k=23). The EIP-4844 SRS is therefore **~2,000× too small** and cannot
 be used.
 
@@ -68,34 +68,20 @@ updatable ceremony sized for halo2 (well beyond 2²³ points), reused by Scroll,
 Taiko, Polygon zkEVM, and others. It is still a ceremony (1-of-N honesty on the
 PSE participants), but N is large and the transcript is publicly audited.
 
-### 1.1 The file MUST be at exactly k=23 (not “k ≥ 23”)
+### 1.1 Sizing & truncation (`k=23` domain, `truncate-srs`)
 
-`halo2_proofs::poly::commitment::Params::read` reads the file’s embedded `k`
-**as-is — there is no truncation**, and the prover then allocates a witness
-grid of `2^params.k()` rows. Consequences of a wrong-k file:
+`load_srs_axiom(circuit_k)` asserts `params.k() >= circuit_k` (`21`) rather
+than requiring an exact equality check, **however** passing the pinned `k=23`
+SRS (`1,073,742,084` bytes = `1.00 GiB`) without downsizing means keygen, proving,
+and `Halo2Verifier.axiom.sol` all use the **`k=23` Plonk domain** (`2^23` rows):
 
-- `k < 23` → halo2 rejects with `NotEnoughRowsAvailable` (circuit doesn’t fit).
-- `k > 23` → `create_proof` still allocates `2^k` rows. A k=26 file would
-  allocate **64M rows (~120 GiB RSS)** — the prover OOMs even though the
-  circuit only uses 8M. AND the proof verifies against a domain the on-chain
-  verifier (which embeds the VK’s `k`) does not expect → proofs fail on-chain.
-
-The prover now enforces this with `ensure_params_k` (a mismatch aborts with a
-message naming both k values, the memory multiplier, and this doc) — so the
-**pinned file itself must be k=23**.
-
-> ✅ **Truncation IS supported (correcting an earlier note).** This doc
-> previously stated truncation was impossible because `Params.g_lagrange` is
-> `pub(crate)`. That is out of date for the PSE halo2 fork (tag v0.3.0): the
-> `Params` trait exposes a public **`downsize(&mut self, k)`** method that
-> truncates the monomial basis AND recomputes the Lagrange basis via halo2's
-> own audited `g_to_lagrange`. The repo ships **`tools/src/truncate_srs.rs`**
-> (CLI: `truncate-srs`) which `read`s a larger-k file, calls `downsize(23)`,
-> and `write`s the result — reusing halo2's own serialization, no private-field
-> access. It is mathematically sound: a KZG SRS is the power vector
-> `[1, τ, τ², …, τ^(n-1)]·G₁`, so the first `2^23` powers of a k=24/25/26 SRS
-> ARE the k=23 SRS for the same trapdoor τ — identical ceremony security. See
-> §2.1 below for the one-command path (`--truncate-from`).
+- Using an SRS with different `k` from `23` changes the Plonk domain baked into
+  the verifying key and causes the deployed Base mainnet verifier to reject proofs.
+- If a ceremony publisher only distributes a larger file (`k=24/25/26`),
+  **truncation IS supported** via `Params::downsize(23)` in halo2's `Params`
+  trait (`tools/src/truncate_srs.rs` / `truncate-srs` CLI, invoked by
+  `scripts/fetch-pse-srs.sh --truncate-from`), which truncates the monomial
+  basis and recomputes Lagrange commitments for the exact same trapdoor `τ`.
 
 ---
 
@@ -106,10 +92,9 @@ the system is "deploy and forget" — claimants self-serve forever.
 
 ### 2.1 Obtain the PSE halo2 params file at k=23
 
-The prover's `Params::<G1Affine>::read` consumes **halo2_proofs 0.3.0's binary
-params format** (the same format `Params::write` produces) at **exactly k=23**
-(see §1.1 — truncation is not possible via the halo2 0.3.x public API). The PSE
-**perpetual powers-of-tau** ceremony (repo:
+The prover's `ParamsKZG::<Bn256>::read` consumes the **halo2 binary params
+format** (`1,073,742,084` bytes = `1.00 GiB` at `k=23`; compatible between PSE
+and axiom `halo2curves`). The PSE **perpetual powers-of-tau** ceremony (repo:
 `privacy-scaling-explorations/perpetualpowersoftau`) publishes a raw MPC
 *transcript*, not halo2 params directly. To produce a halo2 params file at k=23
 you extract from that transcript using the PSE phase2 / halo2 setup tooling at
@@ -185,9 +170,9 @@ k=23**:
    ceremony's final accumulated transcript has a publicly committed digest). If
    you ran phase2 extraction yourself, the digest is whatever you produced — the
    trust is in the ceremony transcript, not a hash you were told.
-3. Sanity-check the file parses as halo2 params and reports **k=23** (the
-   readiness checker's `ensure_params_k` enforces this at runtime; you can also
-   confirm via `Params::read` + `params.k()` in a one-off script).
+3. Sanity-check the file parses as halo2 params and reports **k=23** (`verify-srs`
+   in `tools/src/verify_srs.rs` validates the header, G1/G2 point counts, and
+   non-trivial points; `load_srs_axiom` also checks `srs_k >= circuit_k` at load).
 
 **Automated cross-check:** `scripts/verify-srs-provenance.sh` reads the pinned
 `KZG_SRS_SHA256`/`KZG_SRS_URL` from the code, fetches the SRS from the pinned
@@ -275,18 +260,21 @@ deployer beyond the published, pinned hash — which is itself a commitment to a
 public ceremony the deployer had no part in.
 
 1. **Install** the `zkmist` CLI (see `README.md`).
-2. **Run** `zkmist prove --key-file <your-key> <eligibility args>`.
+2. **Run** `zkmist prove` (or `zkmist prove --key-file <path-to-key>`).
    - On first run the CLI streams the pinned SRS file to
-     `~/.zkmist/cache/v2_params_k23.bin`, showing a progress bar, and verifies
-     its SHA-256 against the value compiled into the binary. **A mismatch
-     aborts before any proof is created.** This is a few hundred MB and happens
-     once. The file’s k (23) is also asserted before use.
+     `~/.zkmist/cache/v2_axiom_srs.bin` (`~1.00 GiB` / `1,073,742,084` bytes),
+     showing a progress bar, and verifies its SHA-256 against `KZG_SRS_SHA256`
+     compiled into the binary. **A mismatch aborts before any proof is created.**
+     It also asserts `srs_k >= circuit_k` before use.
    - On every subsequent run the cached file is **re-hashed** and compared to
      the pinned value before use — so a tampered local cache is also rejected.
-3. The CLI creates the Halo2-KZG proof, **verifies it locally** against the
-   pinned SRS, and writes the proof file.
+3. The CLI creates the Halo2-KZG proof, verifies `nullifier_result == nullifier`,
+   and atomically writes `~/.zkmist/proofs/zkmist_proof_<timestamp>.json` (mode
+   `0600`). Optionally run `zkmist verify <proof.json>` (requires Foundry +
+   source tree) to verify locally against the exact Base `Halo2Verifier`
+   bytecode in `revm` before spending gas.
 4. Submit the proof to the `ZKMAirdrop` contract (`zkmist submit`), which
-   verifies it on-chain via `Halo2Verifier` (a single `ecPairing` check).
+   verifies it on-chain via `Halo2Verifier` (BN254 `ecPairing` precompile).
 
 **What the claimant is trusting:** that *at least one* of the many PSE ceremony
 participants was honest and destroyed their contribution. They are **not**
@@ -297,23 +285,22 @@ SHA-256 catches substitution), or their own cache (re-verified each run).
 
 ## 4. Local development / testing without the real SRS
 
-For local dev and CI you do not need the multi-hundred-MB transcript. Set:
+For local dev and tests you do not need the `1.00 GiB` (`k=23`) transcript. Set:
 
 ```bash
 export ZKMIST_DEV_SRS=1
 ```
 
-The prover then generates a **random, self-contained SRS** via `Params::new`
-and caches it locally. **Never use proofs produced this way on mainnet** — the
-operator of the dev SRS knows its trapdoor and can forge proofs. This path is
-clearly warned at runtime and flagged by the readiness checker (`[1c/8]` would
-flip to failing only if the dev gate were removed; `[1d/8]` fails until the real
-hash is pinned, which is the real gate).
+The prover then calls `gen_srs(circuit_k)` (a **toxic-waste SRS** at **`k=21`**)
+instead of loading `v2_axiom_srs.bin`. **Never use proofs produced this way on
+mainnet** — the operator knows its trapdoor (`params.k() == 21`, so it will
+also be rejected by the `k=23` mainnet verifier anyway). This path is warned
+at runtime and is disabled unless `ZKMIST_DEV_SRS=1` is set (checked by
+`readiness` `[1c/8]` / `[1d/8]`).
 
-Note: at k=23, `Params::new` takes a couple of minutes on first run (it builds
-8.4M points from scratch). The cached dev file makes subsequent runs fast. The
-production download path avoids this cost entirely (the transcript is
-pre-computed by the ceremony).
+Generating a dev SRS at `k=21` takes only a few seconds (used for local dev,
+`cargo test`, and dev-SRS benchmarks; production verification uses the pinned
+`k=23` PSE ceremony file).
 
 ---
 

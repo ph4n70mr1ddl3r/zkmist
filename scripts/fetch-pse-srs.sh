@@ -26,17 +26,16 @@
 #     • PSE perpetual-pow-τ:  https://github.com/privacy-scaling-explorations/perpetualpowersoftau
 #     • Scroll prover SRS:    https://github.com/scroll-tech  (search their repos for "srs"/"kzg")
 #     • Taiko prover SRS:     https://github.com/taikoxyz     (search their repos for "srs"/"setup")
-# If no reputable publisher serves EXACTLY k=23, the gold-standard path is to
-# run PSE phase2 extraction at k=23 yourself (deterministic → cross-checkable).
-# Truncating a larger file is NOT supported by the halo2 0.3.x public API —
-# see docs/kzg-srs.md §1.1 before considering it.
+# If no reputable publisher serves EXACTLY k=23, either run PSE phase2
+# extraction at k=23 or downsize a larger (e.g. k=24) file via `--truncate-from`
+# (uses halo2's audited `Params::downsize` — same trapdoor τ).
 #
 # ── Usage ────────────────────────────────────────────────────────────────
 #   # Real fetch (one source + its independently-obtained digest):
 #   ./scripts/fetch-pse-srs.sh \
 #       --url https://example.org/params-k23.bin \
 #       --sha256 <64-hex-char-digest> \
-#       --out ~/.zkmist/cache/v2_params_k23.bin
+#       --out ~/.zkmist/cache/v2_axiom_srs.bin
 #
 #   # Strongest: two independent sources, cross-checked:
 #   ./scripts/fetch-pse-srs.sh \
@@ -68,7 +67,14 @@ cd "$PROJECT_ROOT"
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 say() { echo -e "${GREEN}[$(date +%H:%M:%S)]${NC} $*"; }
 warn() { echo -e "${YELLOW}[$(date +%H:%M:%S)] WARN:${NC} $*"; }
-die() { echo -e "${RED}[$(date +%H:%M:%S)] FAIL:${NC} $*" >&2; cleanup; exit 1; }
+TMPDIR_WORK="$(mktemp -d)"
+TEMPS=()
+cleanup() {
+    for f in "${TEMPS[@]:-}"; do [[ -n "$f" && -f "$f" ]] && rm -f "$f"; done
+    rm -rf "$TMPDIR_WORK" 2>/dev/null || true
+}
+trap cleanup EXIT
+die() { echo -e "${RED}[$(date +%H:%M:%S)] FAIL:${NC} $*" >&2; exit 1; }
 
 # ── Arg parsing ──────────────────────────────────────────────────────────
 URLS=()
@@ -78,28 +84,23 @@ EXPECT_K=23
 SELF_TEST=0
 TRUNCATE_INPUT=""   # if set, downsize this larger-k file to EXPECT_K instead of downloading
 
+require_arg() {
+    [[ $# -ge 2 ]] || die "$1 requires a value"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --url)            URLS+=("$2"); shift 2 ;;
-        --sha256)         SHA256="${2,,}"; shift 2 ;;   # lowercase
-        --out)            OUT="$2"; shift 2 ;;
-        --expect-k)       EXPECT_K="$2"; shift 2 ;;
+        --url)            require_arg "$@"; URLS+=("$2"); shift 2 ;;
+        --sha256)         require_arg "$@"; SHA256="${2,,}"; shift 2 ;;   # lowercase
+        --out)            require_arg "$@"; OUT="$2"; shift 2 ;;
+        --expect-k)       require_arg "$@"; EXPECT_K="$2"; shift 2 ;;
         --self-test)      SELF_TEST=1; shift ;;
-        --truncate-from)  TRUNCATE_INPUT="$2"; shift 2 ;;
+        --truncate-from)  require_arg "$@"; TRUNCATE_INPUT="$2"; shift 2 ;;
         --help|-h)
-            sed -n '3,68p' "$0"; exit 0 ;;
+            sed -n '2,61p' "$0"; exit 0 ;;
         *) die "unknown arg: $1 (try --help)" ;;
     esac
 done
-
-# ── Temp-file hygiene ────────────────────────────────────────────────────
-TMPDIR_WORK="$(mktemp -d)"
-TEMPS=()
-cleanup() {
-    for f in "${TEMPS[@]:-}"; do [[ -n "$f" && -f "$f" ]] && rm -f "$f"; done
-    rm -rf "$TMPDIR_WORK" 2>/dev/null || true
-}
-trap cleanup EXIT
 
 # Portable SHA-256 of a file (sha256sum on Linux, shasum -a 256 on macOS/BSD).
 sha256_file() {
@@ -132,7 +133,7 @@ if [[ "$SELF_TEST" -eq 1 ]]; then
     DEV_K=10
     cargo run --release -q -p zkmist-tools --example prime_dev_srs -- "$DEV_K" \
         >/dev/null 2>&1 || die "prime_dev_srs $DEV_K failed"
-    DEV_FILE="$HOME/.zkmist/cache/v2_params_k${DEV_K}.bin"
+    DEV_FILE="$HOME/.zkmist/cache/dev_params_k${DEV_K}.bin"
     [[ -f "$DEV_FILE" ]] || die "dev file not found at $DEV_FILE"
 
     build_verify_srs
@@ -200,9 +201,11 @@ build_verify_srs
 
 say "Fetching ${#URLS[@]} source(s); asserting k=$EXPECT_K and (if given) SHA-256=$SHA256"
 DOWNLOADS=()
+url_idx=0
 for url in "${URLS[@]}"; do
     fname="$(basename "$url" | tr -c 'A-Za-z0-9._-' '_')"
-    tmp="$TMPDIR_WORK/$fname"
+    tmp="$TMPDIR_WORK/${url_idx}_${fname}"
+    url_idx=$((url_idx + 1))
     say "  ↓ $url"
     curl -fL --retry 3 --connect-timeout 30 -o "$tmp" "$url" \
         || die "download failed: $url"

@@ -4,7 +4,7 @@
 
 [![Chain](https://img.shields.io/badge/chain-Base-0052FF)](https://base.org)
 
-> **⚠️ LIVE on Base mainnet (since 2026-07-06) — the ZK circuit is NOT externally audited.** The contracts ([DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)) are immutable and accepting claims (10,000 ZKM each, until 2027-01-01). The axiom Halo2-KZG circuit verifies at production **k=21** (honest happy-path + four negative forgery cases reject; the real-KZG prover and the on-chain verifier round-trips pass), and the soundness-critical **wiring between the secp256k1 scalar, the Keccak-derived address, and the nullifier is constrained** (leaf↔address, nullifier↔scalar, pubkey↔Keccak-input). However, the custom pubkey byte-bridge / Keccak / Poseidon-Merkle gadgets and the three-pillar wiring **have not been independently audited** — treat claims accordingly. The committed-verifier on-chain round-trip (`contracts/test/ZKM.realroundtrip.t.sol`) is an opt-in gate (`RUN_REAL_ROUNDTRIP=1`) with an intentionally-uncommitted fixture, so the end-to-end "real proof mints on-chain" property is not yet locked into CI. The KZG SRS is pinned and its provenance is byte-confirmed against the public ceremony transcript (`tools/src/verify_srs_from_ptau.rs`); the on-chain verifier is the real axiom one, byte-pinned by the readiness checker. The secp256k1 scalar multiplication runs on **halo2-ecc's audited chips**. See [STATUS.md](./STATUS.md) for live state, [SECURITY.md](./SECURITY.md), [DEPLOYMENT.md](./DEPLOYMENT.md), and [V2_PLAN.md](./V2_PLAN.md) for architecture.
+> **⚠️ LIVE on Base mainnet (since 2026-07-06) — the ZK circuit is NOT externally audited.** The contracts ([DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)) are immutable and accepting claims (10,000 ZKM each, until 2027-01-01). The axiom Halo2-KZG circuit shapes advice columns at **k=21** (~1.69M cells) and proves/verifies on the **k=23** Plonk domain matching the deployed `Halo2Verifier.axiom.sol` (honest happy-path + negative forgery cases pass; the real-KZG prover and the on-chain verifier round-trips pass), and the soundness-critical **wiring between the secp256k1 scalar, the Keccak-derived address, and the nullifier is constrained** (leaf↔address, nullifier↔scalar, pubkey↔Keccak-input). However, the custom pubkey byte-bridge / Keccak / Poseidon-Merkle gadgets and the three-pillar wiring **have not been independently audited** — treat claims accordingly. The committed-verifier on-chain round-trip (`contracts/test/ZKM.realroundtrip.t.sol`) is an opt-in gate (`RUN_REAL_ROUNDTRIP=1`) with an uncommitted fixture (while CI's `rust-test-slow` job runs `ZKMIST_RUN_CLAIM_ROUNDTRIP=1 cargo test --release -p zkmist-circuits --test claim_evm_roundtrip`). The KZG SRS is pinned and its provenance is byte-confirmed against the public ceremony transcript (`tools/src/verify_srs_from_ptau.rs`); the on-chain verifier is byte-pinned by the readiness checker. See [STATUS.md](./STATUS.md) for live state, [SECURITY.md](./SECURITY.md), [DEPLOYMENT.md](./DEPLOYMENT.md), and [V2_PLAN.md](./V2_PLAN.md) for architecture.
 >
 > Note: a high test count is **not** a soundness signal — Halo2's `MockProver` only verifies gates that exist; it cannot detect a *missing* constraint.
 
@@ -84,7 +84,7 @@ A relayer or observer cannot link the qualified address to the receiving address
 ### Prerequisites
 
 - **Rust** (stable) — [rustup.rs](https://rustup.rs)
-- **~8 GB free RAM** for proof generation. The axiom k=21 real-KZG path peaks ≈**5.5 GiB** (measured 2026-12-05 — see [docs/benchmarks.md](./docs/benchmarks.md)); the first `prove`/`fetch` also builds the 2^26 Poseidon tree (~5–10 min, ~4–6 GB RAM). The historical "~32 GiB required" figure referred to the retired PSE k=23 circuit and no longer applies.
+- **~24–32 GB free RAM** recommended for mainnet proof generation. Because `Halo2Verifier.axiom.sol` was generated against the universal `k=23` PSE KZG SRS (`params-k23.bin`) without downsizing, mainnet keygen/proving runs on the `k=23` Plonk domain (**~20+ GiB RAM**; vs. `~5.5 GiB` under `ZKMIST_DEV_SRS=1` at `k=21` — see [docs/benchmarks.md](./docs/benchmarks.md)). The first `prove`/`fetch` also builds the 2^26 Poseidon tree (~5–10 min multicore, ~4–6 GB RAM).
 - **~6 GB disk** (2.8 GB eligibility list + KZG SRS cache + working space)
 
 ### Build
@@ -195,8 +195,9 @@ Measured 2026-12-05 on the real deployed verifier — canonical numbers live in
 
 | Operation | Gas | Cost (Base) |
 |-----------|-----|-------------|
-| **Claim** | **304,591** | ~cents (e.g. ≈$0.09 at 0.1 gwei, $3k/ETH) |
-| **Full Deploy (3 contracts)** | **4,542,049** | (verifier 2.29M + token 1.14M + airdrop 1.10M) |
+| **Verifier only (`Halo2Verifier.verifyProof`)** | **304,591** | revm local verifier measurement |
+| **Claim execution (`ZKMAirdrop.claim()`)** | **360,653** | **~404k** total tx gas incl. intrinsic + calldata (~cents on Base) |
+| **Full Deploy (3 contracts)** | **4,542,049** | (verifier 2,293,964 + token 1,143,836 + airdrop 1,104,249) |
 
 > **Note:** axiom Halo2-KZG (SHPLONK) proofs are ~1.4 KB (1376 bytes). The
 > verifier performs full BN254 pairing verification via the `ecPairing`
@@ -225,17 +226,9 @@ The Halo2-KZG circuit proves:
 3. **Nullifier Correctness:** Confirms `poseidon(Fr(key), Fr(domain))` matches the submitted nullifier
 4. **Non-zero Recipient:** Rejects `address(0)` to prevent token burns
 
-Public inputs: `[merkleRoot, nullifier, recipient]`. No journal — inputs are direct calldata.
+Public inputs: `[merkleRoot, nullifier, recipient, chain_id]`. No journal — inputs are direct calldata (`proof`, `nullifier`, `recipient`; the contract injects its committed `merkleRoot` and `block.chainid` before calling the verifier).
 
-**Soundness:** `field_mul` / `field_add_carried` / `field_sub` in the secp256k1
-gadget reduce their wide products modulo the secp256k1 field prime using sound
-integer carry chains (`carry_chain_columns`, final carry-out constrained to 0)
-plus a witnessed quotient `q` with `result + q·p = V` and a canonicalization
-proof `result < p` (`reduce_canonical_mod_p`) — the same strategy as audited
-non-native libraries (`halo2wrong`, `scroll-tech/halo2-secp256k1`). (An earlier
-Schwartz–Zippel product check was reverted as mathematically incorrect for
-base-2^64 limbs.) The k=23 MockProver confirmation of this gadget is a pending
-pre-deployment gate; see [DEPLOYMENT.md](./DEPLOYMENT.md) Phase 0.
+**Constraint summary:** Secp256k1 scalar multiplication (`sk * G`), public-key coordinate-to-byte decomposition (`secp_axiom.rs`), Keccak-256 address derivation (`keccak_axiom.rs`), 26-level `halo2-base` Poseidon Merkle inclusion (`merkle_axiom.rs`), and Poseidon nullifier binding (`nullifier_axiom.rs`) are wired in [`claim_axiom.rs`](./circuits/src/claim_axiom.rs). See [docs/axiom-backend-migration.md](./docs/axiom-backend-migration.md) for historical migration notes.
 
 ### Merkle Tree (`merkle-tree/`)
 
@@ -254,11 +247,12 @@ pre-deployment gate; see [DEPLOYMENT.md](./DEPLOYMENT.md) Phase 0.
 
 The project includes verified test vectors for cross-implementation validation:
 
-| Component | Input | Expected Output |
-|-----------|-------|-----------------|
+| Component | Input | Expected Output (`halo2-base` sponge) |
+|-----------|-------|----------------------------------------|
 | Address derivation | Private key `0x0123...cdef` | `0xfcad0b19bb29d4674531d6f115237e16afce377c` |
-| Leaf hash | Address above | `0x1b074e636009c422c17f904b91d117b96f506bc28f55c428ccdbe5e80d4d18e9` |
-| Interior hash | `poseidon(Fr(1), Fr(2))` | `0x115cc0f5e7d690413df64c6b9662e9cf2a3617f2743245519e19607a4417189a` |
+| Leaf hash | Address above | `0x229aea1f7386e8e4fd3a84fe9ee12a1d16c480842d143416a34f28551fabae34` |
+
+Cross-implementation consistency tests (address derivation, leaf hash, and CLI-vs-circuit native nullifier) live in [`cli/src/main.rs`](./cli/src/main.rs).
 
 ---
 
@@ -267,14 +261,14 @@ The project includes verified test vectors for cross-implementation validation:
 ### Run Tests
 
 ```shell
-# Rust unit tests (fast)
+# Rust tests
 cargo test -p zkmist-merkle-tree
-cargo test -p zkmist-circuits
+cargo test -p zkmist-circuits --lib
 cargo test -p zkmist-cli --bin zkmist
+cargo test -p zkmist-tools --features monitoring
 
-# Heavy circuit tests (production depth-26 + real-KZG round-trip run as part
-# of the default suite in release mode; the on-chain EVM round-trip is
-# env-gated:
+# Heavy circuit tests (depth-26 MockProver + env-gated on-chain EVM round-trip)
+cargo test --release -p zkmist-circuits
 ZKMIST_RUN_CLAIM_ROUNDTRIP=1 cargo test --release -p zkmist-circuits \
     --test claim_evm_roundtrip -- --nocapture
 
@@ -286,8 +280,9 @@ cd contracts && forge test -vvv
 
 ```shell
 cargo fmt --all -- --check
-cargo clippy --workspace -- -D warnings
-cd contracts && forge fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p zkmist-tools --features monitoring --all-targets -- -D warnings
+cd contracts && forge fmt test/ --check
 ```
 
 ### Compute Merkle Root
@@ -318,7 +313,7 @@ cargo run -p zkmist-tools --bin readiness
 ### Monitor Deployed Contracts
 
 ```shell
-cargo run -p zkmist-tools --bin monitor -- <airdrop_address> --rpc https://mainnet.base.org --interval 60
+cargo run -p zkmist-tools --features monitoring --bin monitor -- <airdrop_address> --rpc https://mainnet.base.org --interval 60
 ```
 
 ### Benchmark Proving Pipeline
@@ -332,23 +327,16 @@ cargo run --release -p zkmist-cli --bin zkmist -- bench --tree-depth 4
 ## Deployment
 
 ```shell
-cd contracts
-
+# From repo root:
 # 1. Set deployer key (needs ETH on Base for gas)
 export PRIVATE_KEY=0x...
 
 # 2. Deploy to testnet first (Base Sepolia)
 ./scripts/testnet-deploy.sh
 
-# 3. After testnet validation, deploy to mainnet (Base)
-forge script script/Deploy.s.sol --rpc-url https://mainnet.base.org --broadcast
-
-# 4. Verify contracts
-forge verify-contract <address> Halo2Verifier --chain base
-forge verify-contract <address> ZKMToken --chain base
-forge verify-contract <address> ZKMAirdrop --chain base
-
-# 5. Update AIRDROP_CONTRACT in cli/src/constants.rs
+# 3. After testnet validation, deploy to mainnet (Base) via gated script
+#    (handles readiness check, broadcast, and optional Basescan verification)
+CONFIRM_MAINNET_DEPLOY=yes BASESCAN_API_KEY=... ./scripts/mainnet-deploy.sh
 ```
 
 ---
@@ -361,7 +349,7 @@ The eligibility list (~2.8 GB) is distributed via GitHub Releases with per-file 
 - SHA-256 checksums are verified for each downloaded file
 - The full Merkle tree root is recomputed during `zkmist fetch` (optional, `--no-verify` to skip)
 
-**Recommendation for mirrors:** After initial release, consider mirroring the eligibility list to IPFS or another CDN for censorship resistance. The `zkmist fetch` command supports multiple download sources with automatic fallback.
+**Recommendation for mirrors:** For censorship resistance, mirror the release shards to IPFS or another CDN alongside `v1.0.0-eligibility`; `zkmist fetch` verifies every shard against `manifest.json` SHA-256 checksums and the hardcoded `KNOWN_MERKLE_ROOT`.
 
 ## Relayer Support
 
@@ -404,10 +392,13 @@ No special permissions or contract setup is required.
   (`0x4c750652…Ae14a` airdrop / `0xdd602129…fe0e` token / `0x748a4524…786c`
   verifier) and have accepted real claims. No admin keys exist; nothing can be
   paused, upgraded, or clawed back.
-- The production axiom claim circuit verifies at **k=21**: honest happy-path +
-  four negative forgery cases reject at production depth; the real-KZG prover
-  round-trips through the exact on-chain verifier (revm) at
-  **304,591 gas per claim** (see [docs/benchmarks.md](./docs/benchmarks.md)).
+- The production axiom claim circuit shapes advice columns for **k=21** (~1.69M
+  cells) and proves/verifies on the **k=23** Plonk domain matching the
+  deployed `Halo2Verifier.axiom.sol`: honest happy-path + negative forgery
+  cases pass at production depth; the real-KZG prover round-trips through the
+  exact on-chain verifier (revm) at **304,591 verifier-only gas**
+  (**360,653** execution gas / **~404k** total tx gas in `ZKMAirdrop.claim()` —
+  see [docs/benchmarks.md](./docs/benchmarks.md)).
 - The KZG SRS trust root is the public PSE perpetual-powers-of-tau ceremony
   file (k=23), pinned by SHA-256 in `cli/src/constants.rs` and byte-confirmed
   against the beaconed ceremony transcript by `tools/src/verify_srs_from_ptau.rs`.
@@ -422,11 +413,11 @@ No special permissions or contract setup is required.
   (`secp_axiom.rs::field_point_to_le_bytes`), the Keccak chip
   (`keccak_axiom.rs`), the Poseidon/Merkle gadgets, and the three-pillar wiring
   (`claim_axiom.rs`). This is DEPLOYMENT.md Phase 1 and remains the only
-  soundness blocker. The secp256k1 scalar multiplication itself runs on
-  halo2-ecc's audited chips.
+  soundness blocker.
 - Locking the real-proof → on-chain round-trip into CI: the Forge test
-  (`ZKM.realroundtrip.t.sol`) is a hard gate but opt-in (`RUN_REAL_ROUNDTRIP=1`)
-  because its fixture is a gitignored build artifact. Generate + run it before
+  (`ZKM.realroundtrip.t.sol`) is a hard gate that runs when `RUN_REAL_ROUNDTRIP=1`
+  using a generated `contracts/fixtures/real_roundtrip.json` fixture, while
+  CI's `rust-test-slow` job runs `ZKMIST_RUN_CLAIM_ROUNDTRIP=1 cargo test --release -p zkmist-circuits --test claim_evm_roundtrip`. Generate + run the Foundry gate before
   any trust-critical change:
   ```shell
   cargo run --release -p zkmist-cli -- gen-roundtrip-fixture
@@ -442,7 +433,7 @@ No special permissions or contract setup is required.
 gates that exist; it cannot detect a *missing* constraint. The negative tests
 cover the constraints that are present — the audit covers the ones that should
 be. The current gate suite: `cargo test --release -p zkmist-circuits` (happy
-path + 4 negatives + depth-26 + real-KZG, green), `forge test` (71 tests,
+path + negatives + depth-26 + real-KZG, green), `forge test` (77 tests,
 green), and `cargo run -p zkmist-tools --bin readiness`.
 
 
@@ -450,8 +441,8 @@ green), and `cargo run -p zkmist-tools --bin readiness`.
 
 | Component | Technology |
 |-----------|------------|
-| ZK Proofs | [Halo2-KZG](https://github.com/privacy-scaling-explorations/halo2) (PLONKish, BN254) |
-| Merkle Tree | Poseidon hash (BN254) via [light-poseidon](https://github.com/dmpierre/poseidon) v0.4 |
+| ZK Proofs | Axiom [halo2-base](https://github.com/axiom-crypto/halo2-lib) / `halo2-ecc` / `snark-verifier-sdk` (Halo2-KZG SHPLONK, BN254) |
+| Merkle Tree | Poseidon sponge (`halo2-base` convention using BN254 Grain-LFSR parameters) |
 | CLI | Rust, [clap](https://docs.rs/clap), [alloy](https://github.com/alloy-rs/alloy) |
 | Smart Contracts | Solidity 0.8.28, [Foundry](https://book.getfoundry.sh/), [OpenZeppelin](https://openzeppelin.com/contracts/) |
 | On-chain Verification | BN254 ecPairing precompile (address `0x08`) |

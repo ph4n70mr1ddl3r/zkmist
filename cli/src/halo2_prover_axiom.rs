@@ -1,20 +1,20 @@
 //! Axiom-backend Halo2-KZG prover for ZKMist V2 (Phase 4 — see
-//! `docs/axiom-backend-migration.md`). The axiom counterpart to
-//! [`crate::halo2_prover`]: builds the [`zkmist_circuits::claim_axiom`] circuit,
-//! keygens, and creates a real-KZG **SHPLONK** proof (EVM-compatible transcript,
-//! so it verifies in the snark-verifier-generated `Halo2Verifier.axiom.sol`).
+//! `docs/axiom-backend-migration.md`). Builds the [`zkmist_circuits::claim_axiom`]
+//! circuit, keygens, and creates a real-KZG **SHPLONK** proof (EVM-compatible
+//! transcript, so it verifies in the snark-verifier-generated
+//! `Halo2Verifier.axiom.sol`).
 //!
-//! Public outputs `(merkle_root, nullifier, recipient)` are exposed as the
-//! circuit's public instance, matching the on-chain verifier model.
+//! Public outputs `(merkle_root, nullifier, recipient, chain_id)` are exposed
+//! as the circuit's public instance, matching the on-chain verifier model.
 //!
 //! ℹ️ SRS: `load_srs_axiom` downloads + SHA-256-verifies the pinned PSE
 //! perpetual-powers-of-tau ceremony SRS (`constants::KZG_SRS_URL` /
 //! `KZG_SRS_SHA256`) — the universal k=23 transcript, provenance-confirmed
 //! against the public beaconed ceremony by `tools/src/verify_srs_from_ptau.rs`.
-//! Cached at `~/.zkmist/cache/v2_axiom_srs.bin`. (The committed verifier's
-//! banner mentions `v2_params_k23.bin` — the legacy cache filename under which
-//! the same pinned file was first cached when the verifier was generated; the
-//! hash pin is what matters, not the cache name.)
+//! Cached at `~/.zkmist/cache/v2_axiom_srs.bin`. Note that `kb.use_k(21)`
+//! shapes advice columns while passing the `k=23` `ParamsKZG` without downsizing
+//! runs keygen/proving/verifier on the `k=23` Plonk domain (matching the
+//! immutable deployed `Halo2Verifier.axiom.sol`).
 //! Only `ZKMIST_DEV_SRS=1` (or an unset trust root) falls back to `gen_srs`,
 //! a toxic-waste SRS for dev/testnet only.
 
@@ -161,6 +161,22 @@ pub fn generate_v2_proof_axiom(
         );
     }
 
+    let expected_depth = zkmist_merkle_tree::TREE_DEPTH;
+    if siblings.len() != expected_depth || path_indices.len() != expected_depth {
+        return Err(format!(
+            "Invalid Merkle proof length: {} siblings, {} path indices (expected {})",
+            siblings.len(),
+            path_indices.len(),
+            expected_depth
+        ));
+    }
+    if path_indices.iter().any(|&p| p > 1) {
+        return Err("Invalid Merkle path index: all path_indices must be 0 or 1".to_string());
+    }
+    if *recipient == [0u8; 20] {
+        return Err("Recipient cannot be the zero address".to_string());
+    }
+
     // ── Witnesses → axiom field elements ─────────────────────────────
     let privkey_fq = bytes_be_to_fq(private_key);
     let siblings_fr: Vec<Fr> = siblings.iter().map(|s| bytes_be_to_fr(s)).collect();
@@ -239,6 +255,8 @@ pub fn generate_v2_proof_axiom(
         out[32 - be.len()..].copy_from_slice(&be); // left-pad to 32 BE bytes
         out
     };
+    let claim_amount_wei =
+        ((crate::constants::CLAIM_AMOUNT as u128) * 10u128.pow(18)).to_string();
     let proof_file = crate::types::ProofFile {
         version: 2,
         proof_format_version: crate::constants::PROOF_FORMAT_VERSION,
@@ -246,7 +264,7 @@ pub fn generate_v2_proof_axiom(
         journal: String::new(),
         nullifier: hex::encode(nullifier_bytes),
         recipient: hex::encode(recipient),
-        claim_amount: crate::constants::CLAIM_AMOUNT.to_string(),
+        claim_amount: claim_amount_wei,
         contract_address: crate::constants::AIRDROP_CONTRACT.to_string(),
         chain_id: crate::constants::CHAIN_ID,
         receipt_hex: None,
@@ -274,9 +292,10 @@ pub fn generate_v2_proof_axiom(
     if std::env::var("ZKMIST_GEN_VERIFIER").as_deref() == Ok("1") {
         let sol_code =
             gen_evm_verifier_sol_code::<AxiomClaimMarker, SHPLONK>(&params, &vk, vec![4]);
-        let path = std::path::Path::new("../contracts/src/Halo2Verifier.axiom.sol");
+        let contracts_dir = crate::helpers::find_contracts_dir()?;
+        let path = contracts_dir.join("src").join("Halo2Verifier.axiom.sol");
         if path.exists()
-            && std::fs::read_to_string(path)
+            && std::fs::read_to_string(&path)
                 .map(|c| c.contains("PINNED-SRS VERIFIER"))
                 .unwrap_or(false)
             && std::env::var("ZKMIST_GEN_VERIFIER_FORCE").as_deref() != Ok("1")
@@ -288,8 +307,26 @@ pub fn generate_v2_proof_axiom(
                  re-bless MAINNET_VERIFIER_SHA256 and redeploy."
                 .to_string());
         }
-        std::fs::write(path, sol_code).expect("Failed to write verifier");
-        eprintln!("      [axiom] verifier regenerated from VK (ZKMIST_GEN_VERIFIER sanity check)");
+        let dev_srs = std::env::var("ZKMIST_DEV_SRS").as_deref() == Ok("1");
+        let banner = if dev_srs {
+            "/// @dev ⚠️ DEV-SRS WIRING-ONLY VERIFIER — generated against a toxic-waste\n\
+///      `gen_srs` SRS, NOT the pinned PSE ceremony SRS.\n"
+        } else {
+            "/// @dev PINNED-SRS VERIFIER — generated against the file pinned by\n\
+///      `KZG_SRS_SHA256` (derived from ppot_0080_23.ptau).\n"
+        };
+        let sol_code = sol_code.replacen("pragma solidity 0.8.19;", "pragma solidity ^0.8.19;", 1);
+        let sol_code = sol_code.replacen(
+            "contract Halo2Verifier",
+            &format!("{banner}contract Halo2Verifier"),
+            1,
+        );
+        std::fs::write(&path, sol_code)
+            .map_err(|e| format!("Failed to write verifier {}: {}", path.display(), e))?;
+        eprintln!(
+            "      [axiom] verifier regenerated from VK → {} (ZKMIST_GEN_VERIFIER sanity check)",
+            path.display()
+        );
     }
 
     Ok(nullifier_bytes)

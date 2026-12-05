@@ -14,10 +14,10 @@ pub const CHAIN_ID: u64 = 8453; // Base
 pub const DEFAULT_RPC_URL: &str = "https://mainnet.base.org";
 
 /// Fallback gas limit for claim transactions when RPC estimation fails.
-/// The real claim costs **304,591 gas** (measured 2026-12-05 on the deployed
-/// k=21 axiom verifier — canonical numbers in docs/benchmarks.md); 700K is a
-/// ~2.3× safety multiple. Estimation normally succeeds, so this only fires on
-/// RPCs that reject `eth_estimateGas`.
+/// Verifier-only `evm_verify` costs 304,591 gas (revm); full `ZKMAirdrop.claim()`
+/// execution costs ~360,653 gas (~404k total tx gas including intrinsic + calldata).
+/// 700K is a ~1.7× safety multiple. Estimation normally succeeds, so this only
+/// fires on RPCs that reject `eth_estimateGas` without reverting.
 pub const FALLBACK_GAS_LIMIT: u64 = 700_000;
 
 /// GitHub Release tag hosting the official eligibility list.
@@ -61,8 +61,8 @@ pub const KNOWN_MERKLE_ROOT: &str =
 /// Deployed by scripts/mainnet-deploy.sh (broadcast Deploy.s.sol/8453) at
 /// block 48275440 on 2026-07-06. Immutable contract — no upgrade path.
 /// Canonical record (all three addresses + tx hashes + commitments):
-/// DEPLOYMENT_RECORD.md at the repo root (committed). The raw broadcast runs
-/// stay gitignored under contracts/broadcast/Deploy.s.sol/8453/.
+/// DEPLOYMENT_RECORD.md at the repo root (committed). Broadcast runs are
+/// tracked under contracts/broadcast/Deploy.s.sol/8453/.
 /// If a new deployment is ever needed, update this constant and rebuild:
 ///   cargo build --release -p zkmist-cli
 pub const AIRDROP_CONTRACT: &str = "0x4c750652C84Ce52215c093Bd693f63DefDbAe14a";
@@ -90,7 +90,7 @@ pub const PROOF_LENGTH_MAX: usize = 4000;
 /// bad proofs via the pairing math). Used to size buffers and sanity-check
 /// fixture files.
 ///
-/// Measured: 1376 bytes from `cmd_prove` and 1375 bytes in the
+/// Measured: 1376 bytes from `cmd_prove` and 1376 bytes in the
 /// `real_roundtrip.json` fixture (both via `gen_evm_proof_shplonk`). The prior
 /// value (5888) and bounds (4000..8000) were stale estimates that would have
 /// REJECTED every valid proof at the `submit` pre-filter.

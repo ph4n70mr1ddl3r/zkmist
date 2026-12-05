@@ -44,13 +44,9 @@ import {Halo2Verifier} from "../src/Halo2Verifier.axiom.sol";
 /// ## Current status of the on-chain verifier
 ///
 /// The verifying key is embedded directly in `Halo2Verifier.axiom.sol`
-/// (snark-verifier-generated for the axiom claim circuit at `k=21`, with
-/// non-zero fixed + permutation commitments). There is no separate
-/// `Halo2VerifyingKey.sol` and no k=23 placeholder — the earlier PSE-stack
-/// split no longer applies. The remaining blockers before mainnet are:
-/// generating this fixture against the PINNED PSE SRS, running THIS test green
-/// (with `RUN_REAL_ROUNDTRIP=1`), confirming SRS transcript provenance, and
-/// an external audit — see SECURITY.md.
+/// (snark-verifier-generated for the axiom claim circuit with `use_k(21)`
+/// advice columns on the universal `k=23` PSE SRS domain, with non-zero fixed +
+/// permutation commitments). There is no separate `Halo2VerifyingKey.sol`.
 contract RealRoundtrip is Test {
     ZKMToken internal token;
     ZKMAirdrop internal airdrop;
@@ -132,8 +128,9 @@ contract RealRoundtrip is Test {
         assertFalse(airdrop.usedNullifiers(nullifier), "nullifier already used");
         assertLt(airdrop.totalClaims(), airdrop.MAX_CLAIMS(), "claim cap reached");
 
-        // Expect Claimed(nullifier, 10000e18, recipient, 1).
-        vm.expectEmit(true, false, true, true);
+        // Expect Claimed(nullifier, 10000e18, recipient, 1) — check topic1 (nullifier),
+        // topic2 (recipient), and data (amount, totalClaims).
+        vm.expectEmit(true, true, false, true, address(airdrop));
         emit ZKMAirdrop.Claimed(nullifier, 10_000e18, recipient, 1);
 
         uint256 balBefore = token.balanceOf(recipient);
@@ -197,5 +194,51 @@ contract RealRoundtrip is Test {
 
         vm.expectRevert(bytes("Invalid proof"));
         airdrop.claim(tampered, nullifier, recipient);
+    }
+
+    /// @dev Front-running / recipient swap against the REAL verifier MUST revert.
+    function test_realKzgWrongRecipientRejected() public {
+        if (!_enabled) {
+            console.log("RealRoundtrip: not armed -- wrong-recipient test skipped.");
+            return;
+        }
+        bytes memory proof = vm.parseJsonBytes(_fixtureJson, ".proof");
+        bytes32 nullifier = vm.parseJsonBytes32(_fixtureJson, ".nullifier");
+        address recipient = vm.parseJsonAddress(_fixtureJson, ".recipient");
+        address attacker = address(uint160(recipient) ^ 1);
+        require(attacker != address(0) && attacker != recipient);
+
+        vm.expectRevert(bytes("Invalid proof"));
+        airdrop.claim(proof, nullifier, attacker);
+    }
+
+    /// @dev Cross-chain replay against the REAL verifier MUST revert.
+    function test_realKzgWrongChainIdRejected() public {
+        if (!_enabled) {
+            console.log("RealRoundtrip: not armed -- wrong-chain-id test skipped.");
+            return;
+        }
+        bytes memory proof = vm.parseJsonBytes(_fixtureJson, ".proof");
+        bytes32 nullifier = vm.parseJsonBytes32(_fixtureJson, ".nullifier");
+        address recipient = vm.parseJsonAddress(_fixtureJson, ".recipient");
+
+        vm.chainId(1); // Ethereum mainnet instead of proof's Base (8453)
+        vm.expectRevert(bytes("Invalid proof"));
+        airdrop.claim(proof, nullifier, recipient);
+    }
+
+    /// @dev Substituting a different in-field nullifier against the REAL verifier MUST revert.
+    function test_realKzgWrongNullifierRejected() public {
+        if (!_enabled) {
+            console.log("RealRoundtrip: not armed -- wrong-nullifier test skipped.");
+            return;
+        }
+        bytes memory proof = vm.parseJsonBytes(_fixtureJson, ".proof");
+        bytes32 nullifier = vm.parseJsonBytes32(_fixtureJson, ".nullifier");
+        address recipient = vm.parseJsonAddress(_fixtureJson, ".recipient");
+        bytes32 badNullifier = bytes32(uint256(nullifier) > 1 ? uint256(nullifier) - 1 : 2);
+
+        vm.expectRevert(bytes("Invalid proof"));
+        airdrop.claim(proof, badNullifier, recipient);
     }
 }

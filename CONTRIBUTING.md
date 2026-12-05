@@ -53,28 +53,28 @@ All of the above must pass before submitting a PR.
 | `circuits/` | Halo2-KZG circuit definitions (Rust) |
 | `cli/` | User-facing CLI tool (Rust) |
 | `merkle-tree/` | Shared Poseidon Merkle tree library (Rust) |
-| `tools/` | Dev utilities (compute-root, gen-verifier) |
+| `tools/` | Dev utilities (`compute-root`, `truncate-srs`, `verify-srs`, `verify-srs-from-ptau`, `readiness`, `monitor`) |
 | `contracts/` | Solidity contracts (Foundry project) |
 
 ## Key Invariants
 
 When modifying code, be aware of these cross-component invariants that **must** remain consistent:
 
-1. **Poseidon parameters** — Leaf: t=2 (1 input, R_P=56), Interior: t=3 (2 inputs, R_P=57). Must match in `circuits/`, `cli/`, and `merkle-tree/`.
+1. **Poseidon parameters** — `halo2-base` Poseidon sponge convention (capacity `2^64`, squeeze permutation, digest at `state[1]`, using BN254 Grain-LFSR `t=2, R_P=56` leaf / `t=3, R_P=57` interior parameters) in `circuits/`, `cli/`, and `merkle-tree/src/halo2base.rs`.
 
 2. **Leaf encoding** — 12 zero bytes + 20 address bytes → BN254 field element. Same convention everywhere.
 
-3. **Nullifier domain** — `b"ZKMist_V2_NULLIFIER"` (19 bytes, zero-padded to 32). Must match in circuit and CLI.
+3. **Nullifier domain** — `b"ZKMist_V2_NULLIFIER"` (19 bytes, right-aligned big-endian to 32 bytes / left-zero-padded). Must match in circuit and CLI.
 
 4. **Merkle path direction** — `path_index[i]=0` → left child, `path_index[i]=1` → right child. Must match in circuit, CLI tree builder, and `merkle-tree` library.
 
 5. **Test vectors** — The project defines expected outputs for a known private key. All implementations must reproduce these exact values. Run the relevant tests after any change to hashing or address derivation.
 
-6. **Circuit invariants** — The Halo2 circuit must reproduce the exact same Poseidon outputs as the `light-poseidon` crate for test vectors to match.
+6. **Circuit invariants** — `merkle-tree/src/halo2base.rs` and `circuits/src/poseidon_axiom.rs` must agree byte-for-byte on leaf, interior, and nullifier hashes (cross-checked in `tests/claim_axiom.rs` and `cli/src/main.rs`).
 
 ## Pull Request Process
 
-1. **Create a feature branch** from `main`.
+1. **Create a feature branch** from `master`.
 2. **Make your changes** with clear, descriptive commit messages.
 3. **Add tests** for any new functionality or bug fixes.
 4. **Run the full lint suite** (`cargo fmt`, `cargo clippy`, `forge fmt`).

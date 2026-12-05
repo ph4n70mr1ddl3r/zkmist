@@ -23,9 +23,23 @@
 #
 # Usage:
 #   ./scripts/e2e-test.sh
-#   ./scripts/e2e-test.sh --full   # Also runs the full CLI prove command (requires eligibility list)
+#   ./scripts/e2e-test.sh --full   # Force-runs the proving bench step even if SKIP_BENCH is set
 
 set -euo pipefail
+
+for arg in "$@"; do
+    case "$arg" in
+        --full) unset SKIP_BENCH ;;
+        --help|-h)
+            sed -n '2,26p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -88,9 +102,10 @@ echo "[3/6] Running Solidity tests..."
 cd contracts
 # Command in the `if` condition — see the note in Step 2. A bare failing
 # `forge test` would abort under `set -e` before `fail` could record it.
-if forge test --quiet -vvv 2>&1 | tail -5; then
+if forge test --quiet; then
     pass "Solidity tests"
 else
+    forge test -vvv 2>&1 | tail -20 || true
     fail "Solidity tests"
 fi
 cd "$PROJECT_ROOT"
@@ -126,12 +141,12 @@ else
     BENCH_OUTPUT=$(ZKMIST_DEV_SRS=1 cargo run --release -p zkmist-cli --bin zkmist -- bench --tree-depth 4 2>&1) || true
     ELAPSED=$(($(date +%s) - START))
 
-    echo "$BENCH_OUTPUT" | grep -E "Benchmark|Total|Proof size|Proof in range|under|exceeds|expected"
+    echo "$BENCH_OUTPUT" | grep -E "Benchmark|Total|Proof size|Proof in range|under|exceeds|expected" || true
 
     if echo "$BENCH_OUTPUT" | grep -q "Proof in range.*YES"; then
         pass "Proof size matches expected length"
     else
-        PROOF_SIZE=$(echo "$BENCH_OUTPUT" | grep "Proof size" | grep -oE '[0-9]+' | head -1)
+        PROOF_SIZE=$(echo "$BENCH_OUTPUT" | grep "Proof size" | grep -oE '[0-9]+' | head -1 || true)
         if [ -n "$PROOF_SIZE" ]; then
             # Production axiom SHPLONK proofs at k=21 are ~1376 bytes
             # (instances ++ commitments ++ evaluation proofs). The window is
@@ -209,19 +224,12 @@ else
 fi
 
 READINESS_OUTPUT=$(cargo run --release -p zkmist-tools --bin readiness -- --skip-slow 2>&1) || true
-echo "$READINESS_OUTPUT" | grep -E "Results:|PASS|FAIL|✅|❌|⚠️"
+echo "$READINESS_OUTPUT" | grep -E "Results:|PASS|FAIL|✅|❌|⚠️" || true
 
-# Match the readiness checker's ACTUAL summary line
-#   "Results: N passed, M regression(s), K known blocker(s), S skipped"
-# (tools/src/readiness.rs). The previous `grep -q "0 failed"` could never
-# match — the tool reports "regression(s)", never "failed" — so this branch
-# ALWAYS warned "Readiness check has failures" even on a perfectly clean run
-# (a clean run has 0 regressions but may carry advisory known-blockers like
-# the placeholder AIRDROP_CONTRACT). "0 regression(s)" is the real clean signal.
 if echo "$READINESS_OUTPUT" | grep -q "0 regression(s)"; then
     pass "Readiness check (no regressions)"
 else
-    warn "Readiness check reports regressions (expected pre-deployment)"
+    fail "Readiness check reports regressions"
 fi
 echo ""
 
@@ -290,6 +298,7 @@ else
     echo "      cargo run --release -p zkmist-cli -- gen-roundtrip-fixture"
     echo "      RUN_REAL_ROUNDTRIP=1 forge test --match-contract RealRoundtrip -vvv"
     echo "  [ ] Post-deployment monitoring:"
-    echo "      cargo run --release -p zkmist-tools --features monitoring --bin monitor -- \\\n          0x4c750652C84Ce52215c093Bd693f63DefDbAe14a --rpc https://mainnet.base.org"
+    echo "      cargo run --release -p zkmist-tools --features monitoring --bin monitor -- \\"
+    echo "          0x4c750652C84Ce52215c093Bd693f63DefDbAe14a --rpc https://mainnet.base.org"
     echo "  [ ] (Future redeploys only) testnet rehearsal: ./scripts/testnet-deploy.sh"
 fi

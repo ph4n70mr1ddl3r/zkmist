@@ -31,15 +31,15 @@ pub fn cmd_fetch(no_verify: bool) -> Result<(), String> {
     let manifest = fetch_manifest(&rt)?;
 
     // Verify manifest merkle root against our compile-time constant.
-    let known_root = KNOWN_MERKLE_ROOT
-        .strip_prefix("0x")
-        .unwrap_or(KNOWN_MERKLE_ROOT);
-    if manifest
-        .merkle_root
-        .strip_prefix("0x")
-        .unwrap_or(&manifest.merkle_root)
-        != known_root
-    {
+    let norm_hex = |s: &str| -> String {
+        let t = s.trim();
+        t.strip_prefix("0x")
+            .or_else(|| t.strip_prefix("0X"))
+            .unwrap_or(t)
+            .to_lowercase()
+    };
+    let known_root = norm_hex(KNOWN_MERKLE_ROOT);
+    if norm_hex(&manifest.merkle_root) != known_root {
         return Err(format!(
             "⚠️  Merkle root mismatch — download source may be compromised!\n\
                Manifest root:  {}\n\
@@ -52,65 +52,41 @@ pub fn cmd_fetch(no_verify: bool) -> Result<(), String> {
     }
     eprintln!("      ✓ Merkle root matches known value");
 
+    if manifest.files.is_empty() {
+        return Err("Manifest contains no eligibility files.".to_string());
+    }
+
     eprintln!("      Version: {}", manifest.version);
     eprintln!("      Qualified addresses: {}", manifest.total_qualified);
     eprintln!("      Merkle root: {}", manifest.merkle_root);
     eprintln!("      Files: {}", manifest.files.len());
 
-    // Save manifest
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| format!("Failed to serialize manifest: {}", e))?;
-    std::fs::write(manifest_path(), &manifest_json)
-        .map_err(|e| format!("Failed to write manifest: {}", e))?;
-
     // ── Step 2: Download each file with integrity verification ───────────
     eprintln!("[2/3] Downloading eligibility files...");
     let pb = progress_bar(manifest.files.len() as u64, "files");
+    let download_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3600))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
     for file_entry in &manifest.files {
         let filename = &file_entry.file;
-        // Defense-in-depth path-traversal guard. `filename` drives
-        // `dir.join(filename)` below and is read from the manifest (each file
-        // is SHA-256 verified, but the manifest itself is not integrity-pinned
-        // at fetch time). The compile-time `KNOWN_MERKLE_ROOT` check blocks a
-        // *fake eligibility list*, but a crafted name like `../../.bashrc`
-        // could still write outside the eligibility dir on a compromised
-        // release. Require a bare basename (no separators, not `.`/`..`).
+        // Defense-in-depth path-traversal & manifest-overwrite guard: require a
+        // bare `.csv` basename (no separators, not `.`/`..`, not `manifest.json`).
         let is_bare_basename = std::path::Path::new(filename)
             .file_name()
             .map(|f| f == std::ffi::OsStr::new(filename.as_str()))
             .unwrap_or(false);
-        if !is_bare_basename {
+        if !is_bare_basename || filename == "manifest.json" || !filename.ends_with(".csv") {
             return Err(format!(
-                "manifest contains a filename that is not a bare basename \
-                 (path-traversal guard): {:?}",
+                "manifest contains an invalid eligibility filename (path-traversal guard): {:?}",
                 filename
             ));
         }
-        // Normalize the manifest's expected hash to bare lowercase hex so the
-        // comparison against `hex::encode(...)` (always lowercase) is robust to
-        // a manifest that carries a `0x` prefix, surrounding whitespace, or
-        // uppercase hex digits. The KZG-SRS path already normalizes this way
-        // (`expected_hash.trim().to_lowercase()`); this aligns the eligibility
-        // path so a stray uppercase/whitespace hash never falsely rejects a
-        // valid download with a "SHA-256 mismatch".
-        let expected_hash = file_entry
-            .sha256
-            .trim()
-            .strip_prefix("0x")
-            .unwrap_or(file_entry.sha256.trim())
-            .to_lowercase();
+        let expected_hash = norm_hex(&file_entry.sha256);
         let dest = dir.join(filename);
 
         if dest.exists() {
-            // Verify the existing file's hash by STREAMING it in 64 KiB chunks
-            // (`verify_file_sha256` — the same streaming verifier the KZG-SRS
-            // cache path uses), NOT by buffering the whole (~1.4 GB) CSV into
-            // RAM via `std::fs::read`. Each eligibility file can be hundreds of
-            // MB; the previous whole-file read OOM-killed `zkmist fetch` on
-            // memory-constrained claimant hosts (the same class of unnecessary
-            // whole-file buffering the SRS download avoids by streaming). On a
-            // mismatch or unreadable file, fall through to re-download.
             match verify_file_sha256(&dest, &expected_hash) {
                 Ok(true) => {
                     pb.inc(1);
@@ -131,14 +107,31 @@ pub fn cmd_fetch(no_verify: bool) -> Result<(), String> {
             }
         }
 
-        // Try download sources in priority order
-        let downloaded = try_download_file(filename, &dest, &expected_hash)?;
+        let downloaded = try_download_file_with_client(
+            &rt,
+            &download_client,
+            filename,
+            &dest,
+            &expected_hash,
+        )?;
         if !downloaded {
             return Err(format!("Failed to download {} from GitHub", filename));
         }
         pb.inc(1);
     }
     pb.finish_with_message("done");
+
+    // Persist manifest.json only after every shard has been downloaded and
+    // SHA-256 verified, so an interrupted fetch never leaves a manifest
+    // pointing to missing shards.
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("Failed to serialize manifest: {}", e))?;
+    let m_path = manifest_path();
+    let m_tmp = m_path.with_extension("json.part");
+    std::fs::write(&m_tmp, &manifest_json)
+        .map_err(|e| format!("Failed to write manifest: {}", e))?;
+    std::fs::rename(&m_tmp, &m_path)
+        .map_err(|e| format!("Failed to finalize manifest: {}", e))?;
 
     // ── Step 3: Verify Merkle root via streaming tree (optional) ─────────
     if no_verify {
@@ -167,35 +160,44 @@ pub fn cmd_fetch(no_verify: bool) -> Result<(), String> {
 // ── Command: prove (Halo2-KZG) ──────────────────────────────────────────
 
 pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
-    use zeroize::Zeroize;
-
     // ── Step 1: Credentials ──────────────────────────────────────────────
     eprintln!("[1/4] Enter credentials:");
-    let mut private_key = if let Some(path) = key_file {
+    let private_key = zeroize::Zeroizing::new(if let Some(path) = key_file {
         eprintln!("      Reading private key from: {}", path);
         read_private_key_from_file(path)?
     } else {
         read_private_key()?
-    };
+    });
     let address = derive_address(&private_key)?;
     eprintln!("      → Address: {}", format_address(&address));
+
+    let hasher = Hasher::new();
+    let leaf = hash_leaf(&address, &hasher);
+    let expected_depth = zkmist_merkle_tree::TREE_DEPTH;
+    let known_root_bytes = parse_root_hex(KNOWN_MERKLE_ROOT)?;
+    let allow_custom_root = std::env::var("ZKMIST_ALLOW_CUSTOM_ROOT").as_deref() == Ok("1");
 
     // ── Step 2: Merkle proof (cached or streaming) ───────────────────────
     eprintln!("[2/4] Preparing Merkle proof...");
 
     let cache_path = proof_cache_path(&address);
-    let mut use_cache = false;
     let mut cached_data = None;
 
     if cache_path.exists() {
         eprintln!("      Loading cached proof...");
         if let Ok(file) = std::fs::File::open(&cache_path) {
             let reader = std::io::BufReader::new(file);
-            if let Ok(data) = deserialize_proof(reader) {
-                let (cached_root, _leaf_index, cached_siblings, cached_path) = data.clone();
+            if let Ok((cached_root, _leaf_index, cached_siblings, cached_path)) =
+                deserialize_proof(reader)
+            {
                 let mut valid = true;
 
-                if let Some(manifest) = load_manifest()? {
+                if !allow_custom_root && cached_root != known_root_bytes {
+                    eprintln!(
+                        "      ⚠ Cached proof root does not match KNOWN_MERKLE_ROOT. Rebuilding..."
+                    );
+                    valid = false;
+                } else if let Some(manifest) = load_manifest()? {
                     if verify_root_against_manifest(&cached_root, &manifest).is_err() {
                         eprintln!(
                             "      ⚠ Cached proof root does not match manifest. Rebuilding..."
@@ -206,13 +208,22 @@ pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
                     }
                 }
 
+                if valid
+                    && (cached_siblings.len() != expected_depth
+                        || cached_path.len() != expected_depth
+                        || cached_path.iter().any(|&p| p > 1)
+                        || verify_merkle_proof(&leaf, &cached_siblings, &cached_path) != cached_root)
+                {
+                    eprintln!("      ⚠ Cached Merkle proof failed local verification. Rebuilding...");
+                    valid = false;
+                }
+
                 if valid {
                     eprintln!(
                         "      ✓ Proof cache loaded ({} levels)",
                         cached_siblings.len()
                     );
                     eprintln!("      Root: {}", format_bytes32(&cached_root));
-                    use_cache = true;
                     cached_data = Some((cached_root, cached_siblings, cached_path));
                 }
             } else {
@@ -221,10 +232,10 @@ pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
         }
     }
 
-    let (root, siblings, path_indices) = if use_cache {
-        cached_data.unwrap()
+    let (root, siblings, path_indices) = if let Some(data) = cached_data {
+        data
     } else {
-        eprintln!("      No cached proof — building via streaming tree...");
+        eprintln!("      No valid cached proof — building via streaming tree...");
         eprintln!("      ⚠️  Builds the full 2^26 Poseidon tree (halo2-base), parallel across CPU");
         eprintln!(
             "         cores (~5-10 min on a modern multicore box, ~4-6 GB RAM). Cached after."
@@ -250,31 +261,43 @@ pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
         eprintln!("      ✓ Tree built ({} levels)", streaming_siblings.len());
         eprintln!("      Root: {}", format_bytes32(&streaming_root));
 
+        if !allow_custom_root && streaming_root != known_root_bytes {
+            return Err(format!(
+                "Computed Merkle root {} does not match pinned KNOWN_MERKLE_ROOT {}",
+                format_bytes32(&streaming_root),
+                format_bytes32(&known_root_bytes)
+            ));
+        }
+
         if let Some(manifest) = load_manifest()? {
             verify_root_against_manifest(&streaming_root, &manifest)?;
             eprintln!("      ✓ Root matches manifest");
         }
 
-        // Cache the proof
+        // Cache the proof atomically with 0o600 permissions.
         std::fs::create_dir_all(proofs_dir())
             .map_err(|e| format!("Failed to create proofs dir: {}", e))?;
-        let file = std::fs::File::create(&cache_path)
-            .map_err(|e| format!("Failed to create proof cache: {}", e))?;
-        let writer = std::io::BufWriter::new(file);
-        serialize_proof(
-            &streaming_root,
-            leaf_index,
-            &streaming_siblings,
-            &streaming_path,
-            writer,
-        )
-        .map_err(|e| format!("Failed to write proof cache: {}", e))?;
+        let cache_tmp = cache_path.with_extension(format!("bin.part.{}", std::process::id()));
+        {
+            let file = create_restricted_file(&cache_tmp)
+                .map_err(|e| format!("Failed to create proof cache: {}", e))?;
+            let writer = std::io::BufWriter::new(file);
+            serialize_proof(
+                &streaming_root,
+                leaf_index,
+                &streaming_siblings,
+                &streaming_path,
+                writer,
+            )
+            .map_err(|e| format!("Failed to write proof cache: {}", e))?;
+        }
+        std::fs::rename(&cache_tmp, &cache_path)
+            .map_err(|e| format!("Failed to finalize proof cache: {}", e))?;
 
         (streaming_root, streaming_siblings, streaming_path)
     };
 
-    // Validate sibling count
-    let expected_depth = zkmist_merkle_tree::TREE_DEPTH;
+    // Validate sibling count & verify locally
     if siblings.len() != expected_depth || path_indices.len() != expected_depth {
         return Err(format!(
             "Sibling/path count mismatch: {} siblings, {} path indices (expected {})",
@@ -284,9 +307,6 @@ pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
         ));
     }
 
-    // Verify Merkle proof locally
-    let leaf_hasher = Hasher::new();
-    let leaf = hash_leaf(&address, &leaf_hasher);
     let computed_root = verify_merkle_proof(&leaf, &siblings, &path_indices);
     if computed_root != root {
         return Err(format!(
@@ -298,8 +318,7 @@ pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
     eprintln!("      ✓ Merkle proof verified locally");
 
     // Compute nullifier
-    let interior_hasher = Hasher::new();
-    let nullifier = compute_nullifier(&private_key, &interior_hasher);
+    let nullifier = compute_nullifier(&private_key, &hasher);
     eprintln!("      → Nullifier: {}", format_bytes32(&nullifier));
 
     // ── Step 3: Recipient ────────────────────────────────────────────────
@@ -318,8 +337,9 @@ pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
         "      ║  • Amount:    {} ZKM                           ║",
         CLAIM_AMOUNT
     );
-    eprintln!("      ║  • Duration:  ~10-30 seconds                           ║");
-    eprintln!("      ║  • ⚠️  RECIPIENT IS IRREVOCABLE after proof generation   ║");
+    eprintln!("      ║  • Domain:    k=23 production SRS (~20+ GiB RAM)        ║");
+    eprintln!("      ║  • ⚠️  RECIPIENT IS LOCKED IN THIS PROOF                 ║");
+    eprintln!("      ║       (irrevocable once submitted on-chain)             ║");
     eprintln!("      ╚══════════════════════════════════════════════════════════╝");
     eprint!("      Proceed? [y/N] ");
     io::stderr().flush().ok();
@@ -342,15 +362,33 @@ pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
         .map_err(|e| format!("Failed to create proofs dir: {}", e))?;
     let timestamp = timestamp_string();
     let proof_path = proofs_dir().join(format!("zkmist_proof_{}.json", timestamp));
+    let tmp_proof_path = proofs_dir().join(format!(
+        "zkmist_proof_{}.json.part.{}",
+        timestamp,
+        std::process::id()
+    ));
 
-    let _nullifier_result = crate::halo2_prover_axiom::generate_v2_proof_axiom(
+    let nullifier_result = crate::halo2_prover_axiom::generate_v2_proof_axiom(
         &private_key,
         &sibling_arr[..TREE_DEPTH],
         &path_arr[..TREE_DEPTH],
         &root,
         &recipient,
-        &proof_path,
+        &tmp_proof_path,
     )?;
+
+    if nullifier_result != nullifier {
+        let _ = std::fs::remove_file(&tmp_proof_path);
+        return Err(format!(
+            "Internal error: circuit nullifier ({}) != off-chain nullifier ({})",
+            format_bytes32(&nullifier_result),
+            format_bytes32(&nullifier)
+        ));
+    }
+
+    restrict_file_permissions(&tmp_proof_path);
+    std::fs::rename(&tmp_proof_path, &proof_path)
+        .map_err(|e| format!("Failed to finalize proof file: {}", e))?;
 
     eprintln!();
     eprintln!("      ✓ Proof saved: {}", proof_path.display());
@@ -366,32 +404,59 @@ pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
     eprintln!("         to your claim. Store securely and only share with trusted");
     eprintln!("         relayers. The qualified address is NOT revealed on-chain.");
 
-    // Defense-in-depth: wipe the claimant key from memory now that the proof
-    // is generated. (k256's SigningKey is already ZeroizeOnDrop; this covers
-    // the raw [u8; 32] the prover borrowed.)
-    private_key.zeroize();
-
     Ok(())
 }
 
-// ── Command: submit ──────────────────────────────────────────────────────
+fn parse_root_hex(s: &str) -> Result<[u8; 32], String> {
+    let trimmed = s.trim();
+    let hex_str = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = hex::decode(hex_str).map_err(|e| format!("Invalid root hex: {e}"))?;
+    if bytes.len() != 32 {
+        return Err(format!("Invalid root length: {} bytes", bytes.len()));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
 
-pub fn cmd_submit(
-    proof_file: &str,
-    rpc_url: Option<&str>,
-    private_key_hex: Option<&str>,
-    key_file: Option<&str>,
-) -> Result<(), String> {
-    let content = std::fs::read_to_string(proof_file)
-        .map_err(|e| format!("Failed to read {}: {}", proof_file, e))?;
-    let proof: ProofFile =
-        serde_json::from_str(&content).map_err(|e| format!("Failed to parse proof file: {}", e))?;
+fn create_restricted_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::create(path)
+    }
+}
 
-    eprintln!("Loading proof from: {}", proof_file);
-    eprintln!("  Nullifier: 0x{}", proof.nullifier);
-    eprintln!("  Recipient: 0x{}", proof.recipient);
-    eprintln!("  Chain ID:  {}", proof.chain_id);
+fn restrict_file_permissions(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
 
+fn strip_0x_trimmed(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t)
+}
+
+fn validate_proof_file_common(proof: &ProofFile) -> Result<(Vec<u8>, String), String> {
     if proof.chain_id != CHAIN_ID {
         return Err(format!(
             "Proof chain ID ({}) doesn't match expected ({})",
@@ -399,7 +464,6 @@ pub fn cmd_submit(
         ));
     }
 
-    // Validate proof format version to catch outdated proof files
     if proof.proof_format_version != PROOF_FORMAT_VERSION {
         return Err(format!(
             "Proof format version {} doesn't match expected {}. \
@@ -408,37 +472,20 @@ pub fn cmd_submit(
         ));
     }
 
-    // Validate proof byte length is within the expected range
-    let proof_bytes_len = hex::decode(&proof.proof)
-        .map_err(|e| format!("Invalid proof hex: {}", e))?
-        .len();
-    if !(PROOF_LENGTH_MIN..=PROOF_LENGTH_MAX).contains(&proof_bytes_len) {
+    let raw_proof = hex::decode(strip_0x_trimmed(&proof.proof))
+        .map_err(|e| format!("Invalid proof hex: {}", e))?;
+    if !(PROOF_LENGTH_MIN..=PROOF_LENGTH_MAX).contains(&raw_proof.len()) {
         return Err(format!(
             "Proof length {} bytes is outside expected range [{}, {}]. \
              The proof may be corrupted or generated with wrong parameters.",
-            proof_bytes_len, PROOF_LENGTH_MIN, PROOF_LENGTH_MAX
+            raw_proof.len(),
+            PROOF_LENGTH_MIN,
+            PROOF_LENGTH_MAX
         ));
     }
 
-    // ── Contract-address trust model ─────────────────────────────────
-    // Pre-deployment (`AIRDROP_CONTRACT` is still the placeholder): reject any
-    // proof file that carries the placeholder / zero address — there is no
-    // contract to submit to yet.
-    //
-    // Post-deployment (once `AIRDROP_CONTRACT` is the real address): ALSO
-    // require the proof file's address to equal the pinned constant, so the
-    // JSON's `contract_address` is pure metadata, not a routing instruction.
-    // This closes the footgun where a stale/tampered proof file silently
-    // submits to the wrong contract after mainnet. `AIRDROP_CONTRACT` is the
-    // single source of truth; the proof file must agree.
-    let normalize_addr = |s: &str| -> String {
-        s.trim()
-            .strip_prefix("0x")
-            .unwrap_or(s.trim())
-            .to_lowercase()
-    };
-    let proof_addr = normalize_addr(&proof.contract_address);
-    let pinned_addr = normalize_addr(AIRDROP_CONTRACT);
+    let proof_addr = strip_0x_trimmed(&proof.contract_address).to_lowercase();
+    let pinned_addr = strip_0x_trimmed(AIRDROP_CONTRACT).to_lowercase();
     let pinned_is_placeholder = pinned_addr == "000000000000000000000000000000000000dead";
 
     if proof_addr == "000000000000000000000000000000000000dead"
@@ -459,30 +506,58 @@ pub fn cmd_submit(
         ));
     }
 
-    // Get submitter's private key for gas
-    // (`submitter_key` is zeroized inside the async block once the signer is
-    // constructed — defense-in-depth against the hex string lingering in
-    // memory; note that `--private-key` on the command line is visible in the
-    // process list and shell history, prefer the hidden prompt or --key-file.)
-    let submitter_key = if let Some(key_hex) = private_key_hex {
-        let hex_str = key_hex.strip_prefix("0x").unwrap_or(key_hex);
+    Ok((raw_proof, format!("0x{proof_addr}")))
+}
+
+// ── Command: submit ──────────────────────────────────────────────────────
+
+pub fn cmd_submit(
+    proof_file: &str,
+    rpc_url: Option<&str>,
+    private_key_hex: Option<&str>,
+    key_file: Option<&str>,
+) -> Result<(), String> {
+    let content = std::fs::read_to_string(proof_file)
+        .map_err(|e| format!("Failed to read {}: {}", proof_file, e))?;
+    let proof: ProofFile =
+        serde_json::from_str(&content).map_err(|e| format!("Failed to parse proof file: {}", e))?;
+
+    let nullifier_hex = strip_0x_trimmed(&proof.nullifier);
+    let recipient_hex = strip_0x_trimmed(&proof.recipient);
+    eprintln!("Loading proof from: {}", proof_file);
+    eprintln!("  Nullifier: 0x{}", nullifier_hex);
+    eprintln!("  Recipient: 0x{}", recipient_hex);
+    eprintln!("  Chain ID:  {}", proof.chain_id);
+
+    let (raw_proof_bytes, normalized_contract) = validate_proof_file_common(&proof)?;
+
+    // Get submitter's private key for gas (wrapped in Zeroizing so early
+    // `?` returns still wipe hex key material from memory).
+    let submitter_key = zeroize::Zeroizing::new(if let Some(key_hex) = private_key_hex {
+        eprintln!(
+            "      ⚠️  WARNING: --private-key on the command line is visible in process lists (`ps`) and shell history. \
+             Prefer the hidden prompt or `--key-file`."
+        );
+        let hex_str = strip_0x_trimmed(key_hex);
         if hex_str.len() != 64 {
             return Err("Invalid private key length (expected 64 hex chars)".to_string());
         }
         hex_str.to_string()
     } else if let Some(path) = key_file {
-        use zeroize::Zeroize;
-        let mut key = read_private_key_from_file(path)?;
-        let encoded = hex::encode(&key);
-        key.zeroize(); // wipe the raw key; the signer will zeroize the hex copy below
-        encoded
+        let key = zeroize::Zeroizing::new(read_private_key_from_file(path)?);
+        hex::encode(*key)
     } else {
         eprint!("Submitter private key (for gas, hidden): ");
         io::stderr().flush().ok();
-        let input =
-            rpassword::read_password().map_err(|e| format!("Failed to read input: {}", e))?;
-        input.strip_prefix("0x").unwrap_or(&input).to_string()
-    };
+        let input = zeroize::Zeroizing::new(
+            rpassword::read_password().map_err(|e| format!("Failed to read input: {}", e))?,
+        );
+        let hex_str = strip_0x_trimmed(&input);
+        if hex_str.len() != 64 {
+            return Err("Invalid private key length (expected 64 hex chars)".to_string());
+        }
+        hex_str.to_string()
+    });
 
     let rpc = rpc_url.unwrap_or(DEFAULT_RPC_URL);
     eprintln!("Connecting to Base via: {}", rpc);
@@ -490,59 +565,116 @@ pub fn cmd_submit(
     // Build and submit the claim transaction using alloy
     let rt = tokio::runtime::Runtime::new().map_err(|e| format!("Runtime error: {}", e))?;
     rt.block_on(async {
-        use alloy::primitives::{Address, Bytes, FixedBytes};
+        use alloy::primitives::{Address, Bytes, FixedBytes, U256};
         use alloy::providers::{Provider, ProviderBuilder};
         use alloy::signers::local::PrivateKeySigner;
+        use alloy::signers::Signer as _;
 
-        // Create provider with signer
+        // Create provider with signer pinned to CHAIN_ID
         let signer: PrivateKeySigner = submitter_key
-            .parse()
-            .map_err(|e| format!("Invalid private key: {}", e))?;
-        // Wipe the hex string now that the signer holds the key material.
-        let mut submitter_key = submitter_key;
-        use zeroize::Zeroize;
-        submitter_key.zeroize();
+            .parse::<PrivateKeySigner>()
+            .map_err(|e| format!("Invalid private key: {}", e))?
+            .with_chain_id(Some(CHAIN_ID));
+        drop(submitter_key);
+
         let url: reqwest::Url = rpc.parse().map_err(|e| format!("Invalid RPC URL: {}", e))?;
         let provider = ProviderBuilder::new().wallet(signer).connect_http(url);
 
-        let contract_address: Address = proof.contract_address.parse().map_err(|e| {
+        // Verify connected RPC serves Base (CHAIN_ID) before signing/broadcasting.
+        let rpc_chain_id = provider
+            .get_chain_id()
+            .await
+            .map_err(|e| format!("Failed to query RPC chain ID: {}", e))?;
+        if rpc_chain_id != CHAIN_ID {
+            return Err(format!(
+                "RPC chain ID mismatch: connected to chain {} (expected Base {}). \
+                 Refusing to sign/broadcast transaction on the wrong network.",
+                rpc_chain_id, CHAIN_ID
+            ));
+        }
+
+        let contract_address: Address = normalized_contract.parse().map_err(|e| {
             format!(
                 "Invalid contract address '{}': {}",
                 proof.contract_address, e
             )
         })?;
-        let nullifier_bytes: FixedBytes<32> = format!("0x{}", proof.nullifier)
+        let nullifier_bytes: FixedBytes<32> = format!("0x{}", nullifier_hex)
             .parse()
             .map_err(|e| format!("Invalid nullifier: {}", e))?;
-        let recipient_address: Address = format!("0x{}", proof.recipient)
+        let recipient_address: Address = format!("0x{}", recipient_hex)
             .parse()
             .map_err(|e| format!("Invalid recipient: {}", e))?;
 
-        // Decode hex proof
-        let proof_bytes: Bytes = hex::decode(&proof.proof)
-            .map_err(|e| format!("Invalid proof hex: {}", e))?
-            .into();
+        // Client-side sanity bounds matching ZKMAirdrop.sol
+        if nullifier_bytes == FixedBytes::<32>::ZERO {
+            return Err("Invalid nullifier: zero nullifier is rejected on-chain".to_string());
+        }
+        let bn254_fq = U256::from_str_radix(
+            "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001",
+            16,
+        )
+        .expect("valid BN254 f_q hex");
+        if U256::from_be_bytes(nullifier_bytes.0) >= bn254_fq {
+            return Err("Nullifier is >= BN254 scalar field order f_q".to_string());
+        }
+        if recipient_address == Address::ZERO {
+            return Err("Recipient cannot be the zero address".to_string());
+        }
 
-        // ABI-encode the claim call.
-        // claim(bytes proof, bytes32 nullifier, address recipient)
+        // Pre-flight contract state checks (avoid wasting gas on doomed txs).
+        let is_claimed_call = IZKMAirdrop::isClaimedCall {
+            nullifier: nullifier_bytes,
+        };
+        let is_claimed_tx = alloy::rpc::types::transaction::TransactionRequest::default()
+            .to(contract_address)
+            .input(is_claimed_call.abi_encode().into());
+        let is_claimed_resp = provider
+            .call(is_claimed_tx)
+            .await
+            .map_err(|e| format!("Pre-flight isClaimed() call failed: {}", e))?;
+        let already_claimed = IZKMAirdrop::isClaimedCall::abi_decode_returns(&is_claimed_resp)
+            .map_err(|e| format!("Failed to decode isClaimed(): {}", e))?;
+        if already_claimed {
+            return Err("Nullifier has already been claimed on-chain.".to_string());
+        }
+
+        let is_open_call = IZKMAirdrop::isClaimWindowOpenCall {};
+        let is_open_tx = alloy::rpc::types::transaction::TransactionRequest::default()
+            .to(contract_address)
+            .input(is_open_call.abi_encode().into());
+        let is_open_resp = provider
+            .call(is_open_tx)
+            .await
+            .map_err(|e| format!("Pre-flight isClaimWindowOpen() call failed: {}", e))?;
+        let window_open = IZKMAirdrop::isClaimWindowOpenCall::abi_decode_returns(&is_open_resp)
+            .map_err(|e| format!("Failed to decode isClaimWindowOpen(): {}", e))?;
+        if !window_open {
+            return Err(
+                "Claim window is closed on-chain (deadline passed or claim cap reached)."
+                    .to_string(),
+            );
+        }
+
+        // ABI-encode the claim call: claim(bytes proof, bytes32 nullifier, address recipient)
         let call = claimCall {
-            proof: proof_bytes,
+            proof: Bytes::from(raw_proof_bytes),
             nullifier: nullifier_bytes,
             recipient: recipient_address,
         };
         let call_data = call.abi_encode();
 
         // Build transaction with gas estimation.
-        let base_tx = alloy::rpc::types::transaction::TransactionRequest::default()
+        let mut base_tx = alloy::rpc::types::transaction::TransactionRequest::default()
             .to(contract_address)
             .input(call_data.into());
+        base_tx.chain_id = Some(CHAIN_ID);
 
         let gas_limit = match provider.estimate_gas(base_tx.clone()).await {
             Ok(base) => {
                 // +20% buffer over the RPC estimate (a claim reverts on gas
-                // underestimation, so pad generously). Computed in u128 to stay
-                // overflow-proof regardless of the estimate's integer width.
-                let buffered = (base as u128 + (base as u128) / 5) as u64;
+                // underestimation, so pad generously).
+                let buffered = base.saturating_add(base / 5);
                 eprintln!(
                     "  Gas estimate: {} (using {} with 20% buffer)",
                     base, buffered
@@ -550,7 +682,20 @@ pub fn cmd_submit(
                 buffered
             }
             Err(e) => {
-                eprintln!("  ⚠️  Gas estimation failed: {}", e);
+                let err_str = e.to_string();
+                let lower = err_str.to_lowercase();
+                if lower.contains("revert")
+                    || lower.contains("invalid proof")
+                    || lower.contains("already claimed")
+                    || lower.contains("claim period ended")
+                    || lower.contains("claim cap reached")
+                    || lower.contains("out of field")
+                {
+                    return Err(format!(
+                        "Gas estimation reverted on-chain ({err_str}). Refusing to broadcast a reverting transaction."
+                    ));
+                }
+                eprintln!("  ⚠️  Gas estimation failed (non-revert RPC error): {}", e);
                 eprintln!("      Using fallback gas limit: {}", FALLBACK_GAS_LIMIT);
                 FALLBACK_GAS_LIMIT
             }
@@ -590,14 +735,11 @@ pub fn cmd_submit(
 
 // ── Command: bench ───────────────────────────────────────────────────────
 
-/// Benchmark the proving pipeline with a small Merkle tree.
+/// Benchmark the proving pipeline with a synthetic Merkle tree.
 ///
-/// Generates a proof for a synthetic tree and reports timing for each phase:
-///   1. Merkle tree construction
-///   2. KZG params loading/generation
-///   3. VK/PK generation
-///   4. Proof creation
-///   5. Local verification
+/// Generates a proof for a synthetic tree and reports timing for:
+///   1. Merkle tree construction (`--tree-depth` dense build + full-depth path)
+///   2. Keygen + Halo2-KZG proof generation (written to an auto-cleaned temp dir)
 pub fn cmd_bench(tree_depth: usize) -> Result<(), String> {
     use zkmist_circuits::merkle_axiom::TREE_DEPTH;
     use zkmist_merkle_tree::halo2base::{build_single_leaf_proof, build_tree_streaming_with_depth};
@@ -658,11 +800,11 @@ pub fn cmd_bench(tree_depth: usize) -> Result<(), String> {
     sibling_arr.copy_from_slice(&siblings_ark);
     path_arr.copy_from_slice(&path_indices_u8);
 
-    // Phase 2-4: Proving pipeline via halo2_prover
-    eprintln!("[2/4] Running proving pipeline...");
-    let bench_dir = std::path::PathBuf::from("/tmp/zkmist_bench");
-    std::fs::create_dir_all(&bench_dir).ok();
-    let proof_path = bench_dir.join("bench_proof.json");
+    // Phase 2: Proving pipeline via halo2_prover_axiom (auto-cleaned temp dir)
+    eprintln!("[2/2] Running proving pipeline...");
+    let bench_dir = tempfile::tempdir()
+        .map_err(|e| format!("Failed to create temporary benchmark dir: {}", e))?;
+    let proof_path = bench_dir.path().join("bench_proof.json");
 
     let mut recipient = [0u8; 20];
     recipient[19] = 0x0B;
@@ -687,8 +829,7 @@ pub fn cmd_bench(tree_depth: usize) -> Result<(), String> {
     let proof_bytes = hex::decode(&proof_file.proof)
         .map_err(|e| format!("bench proof is not valid hex: {}", e))?;
 
-    // Cleanup
-    std::fs::remove_file(&proof_path).ok();
+    drop(bench_dir);
 
     eprintln!();
     eprintln!("══════════════════════════════════════════════════════");
@@ -812,8 +953,10 @@ pub fn cmd_gen_roundtrip_fixture(out_path: &str) -> Result<(), String> {
     // Generate the REAL KZG proof. Under a pinned SRS this is mainnet-grade;
     // under ZKMIST_DEV_SRS it is forgeable but still exercises the full
     // create_proof → transcript path (sufficient to validate the verifier).
-    eprintln!("[3/4] Generating real Halo2-KZG proof (heavy; real-KZG proving peaks well under ~10 GiB at k=21 on the axiom backend)...");
-    let tmp = std::env::temp_dir().join("zkmist_roundtrip_proof.json");
+    eprintln!("[3/4] Generating real Halo2-KZG proof (heavy; k=23 production SRS or k=21 dev SRS)...");
+    let tmp_dir = tempfile::tempdir()
+        .map_err(|e| format!("Failed to create temp dir: {}", e))?;
+    let tmp = tmp_dir.path().join("zkmist_roundtrip_proof.json");
     let nullifier = crate::halo2_prover_axiom::generate_v2_proof_axiom(
         &key,
         &sibling_arr,
@@ -826,8 +969,8 @@ pub fn cmd_gen_roundtrip_fixture(out_path: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to read generated proof: {}", e))?;
     let proof_file: ProofFile = serde_json::from_str(&proof_json)
         .map_err(|e| format!("Failed to parse generated proof: {}", e))?;
-    let _ = std::fs::remove_file(&tmp);
-    let proof_hex = proof_file.proof.trim_start_matches("0x");
+    drop(tmp_dir);
+    let proof_hex = strip_0x_trimmed(&proof_file.proof);
 
     #[derive(Serialize)]
     struct Fixture {
@@ -858,8 +1001,10 @@ pub fn cmd_gen_roundtrip_fixture(out_path: &str) -> Result<(), String> {
 
     eprintln!("[4/4] Writing fixture to {}", out_path);
     if let Some(parent) = std::path::Path::new(out_path).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create fixture dir: {}", e))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create fixture dir: {}", e))?;
+        }
     }
     let json = serde_json::to_string_pretty(&fixture)
         .map_err(|e| format!("Failed to serialize fixture: {}", e))?;
@@ -891,12 +1036,17 @@ pub fn cmd_gen_roundtrip_fixture(out_path: &str) -> Result<(), String> {
 
 // ── Command: verify ──────────────────────────────────────────────────────
 
+struct TempFileCleanup(std::path::PathBuf);
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub fn cmd_verify(proof_file: &str) -> Result<(), String> {
     use std::process::Command;
 
     // ── 1. Load + pre-validate the proof (mirrors `submit`'s checks) ────
-    // Rejects obvious garbage (wrong version, corrupt hex, implausible byte
-    // length) BEFORE spending time compiling/running the verifier in forge.
     let content = std::fs::read_to_string(proof_file)
         .map_err(|e| format!("Failed to read {}: {}", proof_file, e))?;
     let proof: ProofFile =
@@ -904,52 +1054,30 @@ pub fn cmd_verify(proof_file: &str) -> Result<(), String> {
 
     eprintln!("Verifying proof locally via the on-chain Halo2Verifier (revm):");
     eprintln!("  File:      {}", proof_file);
-    eprintln!("  Nullifier: 0x{}", proof.nullifier);
-    eprintln!("  Recipient: 0x{}", proof.recipient);
+    eprintln!("  Nullifier: 0x{}", strip_0x_trimmed(&proof.nullifier));
+    eprintln!("  Recipient: 0x{}", strip_0x_trimmed(&proof.recipient));
     eprintln!("  Chain ID:  {}", proof.chain_id);
 
-    if proof.chain_id != CHAIN_ID {
-        return Err(format!(
-            "Proof chain ID ({}) doesn't match expected ({})",
-            proof.chain_id, CHAIN_ID
-        ));
-    }
-    if proof.proof_format_version != PROOF_FORMAT_VERSION {
-        return Err(format!(
-            "Proof format version {} doesn't match expected {}. \
-             Regenerate the proof with the current CLI version.",
-            proof.proof_format_version, PROOF_FORMAT_VERSION
-        ));
-    }
-    let proof_bytes_len = hex::decode(&proof.proof)
-        .map_err(|e| format!("Invalid proof hex: {}", e))?
-        .len();
-    if !(PROOF_LENGTH_MIN..=PROOF_LENGTH_MAX).contains(&proof_bytes_len) {
-        return Err(format!(
-            "Proof length {} bytes is outside expected range [{}, {}]. \
-             The proof may be corrupted or generated with wrong parameters.",
-            proof_bytes_len, PROOF_LENGTH_MIN, PROOF_LENGTH_MAX
-        ));
-    }
+    let _ = validate_proof_file_common(&proof)?;
 
     // ── 2. Locate the Foundry project ──────────────────────────────────
-    // The on-chain axiom Halo2Verifier is Solidity-only (the PSE Rust verifier
-    // was removed), so `verify` runs it in `forge test`'s local EVM (revm) via
-    // contracts/test/ZKM.verify.t.sol.
     let contracts_dir = find_contracts_dir()?;
     eprintln!("  Contracts: {}", contracts_dir.display());
 
-    // ── 3. Stage the proof under contracts/fixtures/ ───────────────────
-    // foundry.toml grants `vm.readFile` read access only to the project root
-    // (`./`), so a proof in ~/.zkmist/proofs/ can't be read directly. Copy it
-    // under fixtures/ (gitignored) and pass a path relative to the project.
+    // ── 3. Stage the proof under contracts/fixtures/ (0o600, auto-cleaned) ──
     let fixtures_dir = contracts_dir.join("fixtures");
     std::fs::create_dir_all(&fixtures_dir)
         .map_err(|e| format!("Failed to create {}: {}", fixtures_dir.display(), e))?;
     let staged_name = format!(".verify-{}.json", std::process::id());
     let staged_path = fixtures_dir.join(&staged_name);
-    std::fs::write(&staged_path, &content)
-        .map_err(|e| format!("Failed to stage proof into {}: {}", staged_path.display(), e))?;
+    {
+        use std::io::Write;
+        let mut f = create_restricted_file(&staged_path)
+            .map_err(|e| format!("Failed to stage proof into {}: {}", staged_path.display(), e))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write staged proof: {}", e))?;
+    }
+    let _cleanup = TempFileCleanup(staged_path.clone());
 
     // ── 4. Run the ProofVerifier test in forge (revm) ──────────────────
     let merkle_root = std::env::var("ZKMIST_MERKLE_ROOT")
@@ -1018,7 +1146,7 @@ fn tail_lines(s: &str, n: usize) -> String {
 // ── Command: check ───────────────────────────────────────────────────────
 
 pub fn cmd_check(address_str: &str) -> Result<(), String> {
-    let address = parse_address(address_str)?;
+    let address = validate_address_checksum(address_str.trim())?;
 
     eprintln!("Checking eligibility for: {}", format_address(&address));
     eprintln!();
@@ -1067,6 +1195,17 @@ pub fn cmd_status(rpc_url: Option<&str>) -> Result<(), String> {
 
         let url: reqwest::Url = rpc.parse().map_err(|e| format!("Invalid RPC URL: {}", e))?;
         let provider = ProviderBuilder::new().connect_http(url);
+
+        let rpc_chain_id = provider
+            .get_chain_id()
+            .await
+            .map_err(|e| format!("Failed to query RPC chain ID: {}", e))?;
+        if rpc_chain_id != CHAIN_ID {
+            return Err(format!(
+                "RPC chain ID mismatch: connected to chain {} (expected Base {})",
+                rpc_chain_id, CHAIN_ID
+            ));
+        }
 
         let contract: Address = AIRDROP_CONTRACT
             .parse()
@@ -1149,7 +1288,7 @@ pub fn cmd_status(rpc_url: Option<&str>) -> Result<(), String> {
             .map_err(|e| format!("totalSupply() decode failed: {}", e))?;
 
         let remaining = MAX_CLAIMS.saturating_sub(total_claims_u64);
-        let minted_supply = total_claims_u64 * CLAIM_AMOUNT;
+        let minted_supply = (total_claims_u64 as u128) * (CLAIM_AMOUNT as u128);
         let pct = (total_claims_u64 as f64 / MAX_CLAIMS as f64) * 100.0;
 
         // Convert from wei (10^18) to whole ZKM using integer arithmetic
@@ -1160,7 +1299,7 @@ pub fn cmd_status(rpc_url: Option<&str>) -> Result<(), String> {
             },
         )?;
         let on_chain_zkm_whole = on_chain_supply_u128 / WEI_PER_ZKM;
-        let minted_zkm_whole = minted_supply as u128;
+        let minted_zkm_whole = minted_supply;
 
         eprintln!("Total claimed:  {}", total_claims_u64);
         eprintln!("Claims left:    {} / {}", remaining, MAX_CLAIMS);

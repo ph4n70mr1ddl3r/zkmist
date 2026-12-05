@@ -84,13 +84,27 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--input" | "-i" => input = args.next(),
-            "--output" | "-o" => output = args.next(),
+            "--input" | "-i" => {
+                input = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("--input requires a file path");
+                    std::process::exit(1);
+                }));
+            }
+            "--output" | "-o" => {
+                output = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("--output requires a file path");
+                    std::process::exit(1);
+                }));
+            }
             "--target-k" => {
-                target_k = args
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(DEFAULT_TARGET_K);
+                let raw = args.next().unwrap_or_else(|| {
+                    eprintln!("--target-k requires an integer value");
+                    std::process::exit(1);
+                });
+                target_k = raw.parse().unwrap_or_else(|_| {
+                    eprintln!("invalid --target-k value '{raw}' (expected u32)");
+                    std::process::exit(1);
+                });
             }
             "--help" | "-h" => {
                 eprintln!(
@@ -111,8 +125,14 @@ fn main() {
         }
     }
 
-    let input_path = input.expect("--input <PATH> is required");
-    let output_path = output.expect("--output <PATH> is required");
+    let input_path = input.unwrap_or_else(|| {
+        eprintln!("--input <PATH> is required");
+        std::process::exit(1);
+    });
+    let output_path = output.unwrap_or_else(|| {
+        eprintln!("--output <PATH> is required");
+        std::process::exit(1);
+    });
 
     eprintln!("╔════════════════════════════════════════════════════════════╗");
     eprintln!("║  ZKMist KZG SRS Truncator (downsize to exactly k)          ║");
@@ -121,34 +141,57 @@ fn main() {
 
     // ── 1. Read the input file via the SAME path the prover uses. ──────────
     eprintln!("[1/5] Reading input: {input_path}");
-    let in_bytes = std::fs::read(&input_path).unwrap_or_else(|e| {
-        eprintln!("   ❌ cannot read input: {e}");
-        std::process::exit(1);
-    });
+    let in_file_len = std::fs::metadata(&input_path)
+        .unwrap_or_else(|e| {
+            eprintln!("   ❌ cannot stat input: {e}");
+            std::process::exit(1);
+        })
+        .len();
     eprintln!(
         "   input size: {:.1} MiB ({} bytes)",
-        in_bytes.len() as f64 / (1024.0 * 1024.0),
-        in_bytes.len()
+        in_file_len as f64 / (1024.0 * 1024.0),
+        in_file_len
     );
 
+    let keep = (1u64 << target_k) as usize;
+    let prefix_bytes_len = 4 + keep * 64;
+    let mut input_prefix = Vec::new();
+
     let mut params = {
-        // Pre-flight: peek the header `k` and reject a value that would make
-        // `ParamsKZG::read` allocate hundreds of GiB (or panic on a 32-bit
-        // `1<<k`) BEFORE handing the input to halo2. The input is an
-        // operator-supplied file (downloaded / extracted, not yet trusted) and
-        // this tool reads it via the SAME `ParamsKZG::read` the prover uses, so
-        // a corrupted / planted header (disk rot, partial write, tampering) or a
-        // truncated download would otherwise OOM-abort instead of producing the
-        // clean "not a valid halo2 KZG params file" error below. Same bug class
-        // as the prover's `reject_untrusted_cache_oversized_k`; see `srs_guard.rs`.
-        if let Err(e) = srs_guard::peek_and_bound_params_k(&in_bytes, &input_path) {
+        use std::io::Read as _;
+        let mut f = std::fs::File::open(&input_path).unwrap_or_else(|e| {
+            eprintln!("   ❌ cannot open input: {e}");
+            std::process::exit(1);
+        });
+        let mut hdr = [0u8; 4];
+        f.read_exact(&mut hdr).unwrap_or_else(|e| {
+            eprintln!("   ❌ cannot read header: {e}");
+            std::process::exit(1);
+        });
+        let k_hdr = u32::from_le_bytes(hdr);
+        if let Err(e) = srs_guard::check_params_k(k_hdr, in_file_len, &input_path) {
             eprintln!("   ❌ {e}");
             eprintln!(
                 "      (refused before ParamsKZG::read — it would have allocated huge memory)"
             );
             std::process::exit(1);
         }
-        let mut reader = BufReader::new(&in_bytes[..]);
+        use std::io::Seek as _;
+        f.seek(std::io::SeekFrom::Start(0)).unwrap_or_else(|e| {
+            eprintln!("   ❌ seek failed: {e}");
+            std::process::exit(1);
+        });
+        // Capture only the kept monomial prefix (header + 2^target_k * 64 bytes)
+        // when the file is large enough, avoiding buffering the entire input.
+        if in_file_len >= prefix_bytes_len as u64 {
+            input_prefix.resize(prefix_bytes_len, 0);
+            f.read_exact(&mut input_prefix).unwrap_or_else(|e| {
+                eprintln!("   ❌ failed to read prefix: {e}");
+                std::process::exit(1);
+            });
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+        }
+        let mut reader = BufReader::new(f);
         ParamsKZG::<halo2curves::bn256::Bn256>::read(&mut reader).unwrap_or_else(|e| {
             eprintln!("   ❌ not a valid halo2 KZG params file: {e}");
             eprintln!("      (ParamsKZG::<Bn256>::read rejected it — the prover would too)");
@@ -185,18 +228,10 @@ fn main() {
         params.get_g().len()
     );
 
-    // ── 2. Serialize the INPUT params to a byte buffer. We will downsize ──
-    //        `params` in place, then re-serialize it, and assert the kept
-    //        G1 monomial points are byte-identical by comparing the leading
-    //        bytes halo2's OWN writer produced (k-header + first `keep` G1
-    //        points, each 64 bytes uncompressed under RawBytes). This proves
-    //        downsize only DROPPED points — it did not alter a kept one.
-    let keep = (1u64 << target_k) as usize;
-    // RawBytes G1 point = 64 bytes (32 x ‖ 32 y); header = 4 bytes (k).
-    let prefix_len = 4 + keep * 64;
-    let mut in_buf = Vec::new();
-    Params::write(&params, &mut in_buf).expect("halo2 Params::write of input");
-    let _ = prefix_len; // kept for clarity; the byte-identity check uses in_buf directly.
+    // ── 2. Capture G2 anchor & kept monomial prefix ───────────────────────
+    eprintln!("[2/5] Recording input G2 & monomial prefix ({keep} G1 points)...");
+    let orig_g2 = params.g2();
+    let orig_s_g2 = params.s_g2();
 
     // ── 3. Downsize via halo2's own audited method. ───────────────────────
     eprintln!(
@@ -212,68 +247,99 @@ fn main() {
         keep,
         "downsize did not truncate g to 2^k"
     );
+    assert_eq!(params.g2(), orig_g2, "downsize altered g2");
+    assert_eq!(params.s_g2(), orig_s_g2, "downsize altered s_g2");
 
-    // Assert the kept points are byte-identical to the input's prefix: serialize
-    // the downsized params and compare the leading G1 bytes halo2 wrote.
-    let mut out_check = Vec::new();
-    Params::write(&params, &mut out_check).expect("halo2 Params::write of output");
-    // Output header now encodes target_k (4 bytes), then `keep` G1 points. The
-    // INPUT's header encoded in_k, so the first 4 bytes differ — compare only
-    // the G1 region (skip each header).
-    assert_eq!(
-        in_buf[4..4 + keep * 64],
-        out_check[4..4 + keep * 64],
-        "downsize altered a kept G1 point — the first 2^target_k monomial \
-         powers must be byte-identical to the input's"
-    );
-    eprintln!("   ✅ monomial prefix (first {keep} G1 points) byte-identical to input");
-
-    // ── 4. Write the output, then round-trip re-read to prove the framing ─
-    //        is intact (the file halo2 wrote is the file halo2 reads).
-    eprintln!("[4/5] Writing output: {output_path}");
-    if let Some(parent) = std::path::Path::new(&output_path).parent() {
-        std::fs::create_dir_all(parent).unwrap_or_else(|e| {
-            eprintln!("   ❌ cannot create output dir: {e}");
-            std::process::exit(1);
-        });
+    // ── 4. Write the output atomically, verify prefix + round-trip. ───────
+    eprintln!("[4/5] Writing output atomically: {output_path}");
+    let out_p = std::path::Path::new(&output_path);
+    if let Some(parent) = out_p.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| {
+                eprintln!("   ❌ cannot create output dir: {e}");
+                std::process::exit(1);
+            });
+        }
     }
+    let tmp_output = format!("{output_path}.part.{}", std::process::id());
     {
-        let f = std::fs::File::create(&output_path).unwrap_or_else(|e| {
-            eprintln!("   ❌ cannot create output: {e}");
+        let f = std::fs::File::create(&tmp_output).unwrap_or_else(|e| {
+            eprintln!("   ❌ cannot create temp output: {e}");
             std::process::exit(1);
         });
         let mut w = BufWriter::new(f);
         Params::write(&params, &mut w).unwrap_or_else(|e| {
+            let _ = std::fs::remove_file(&tmp_output);
             eprintln!("   ❌ write failed: {e}");
             std::process::exit(1);
         });
+        use std::io::Write as _;
+        w.flush().unwrap_or_else(|e| {
+            let _ = std::fs::remove_file(&tmp_output);
+            eprintln!("   ❌ flush failed: {e}");
+            std::process::exit(1);
+        });
     }
-    let out_bytes = std::fs::read(&output_path).unwrap_or_else(|e| {
-        eprintln!("   ❌ cannot read back output: {e}");
-        std::process::exit(1);
-    });
+    drop(params); // Free the ParamsKZG allocation before round-trip re-read.
+
+    let out_len = std::fs::metadata(&tmp_output)
+        .unwrap_or_else(|e| {
+            let _ = std::fs::remove_file(&tmp_output);
+            eprintln!("   ❌ cannot stat output: {e}");
+            std::process::exit(1);
+        })
+        .len();
     eprintln!(
         "   output size: {:.1} MiB ({} bytes)",
-        out_bytes.len() as f64 / (1024.0 * 1024.0),
-        out_bytes.len()
+        out_len as f64 / (1024.0 * 1024.0),
+        out_len
     );
 
-    // Round-trip: re-read the file we just wrote and confirm k + G1 count.
-    let roundtrip = {
-        let mut reader = BufReader::new(&out_bytes[..]);
-        ParamsKZG::<halo2curves::bn256::Bn256>::read(&mut reader)
+    // Assert the kept G1 monomial points in the written output match the input prefix.
+    {
+        use std::io::Read as _;
+        let mut out_f = std::fs::File::open(&tmp_output).unwrap_or_else(|e| {
+            eprintln!("   ❌ cannot re-open output: {e}");
+            std::process::exit(1);
+        });
+        let mut out_prefix = vec![0u8; prefix_bytes_len];
+        out_f.read_exact(&mut out_prefix).unwrap_or_else(|e| {
+            eprintln!("   ❌ failed to read output prefix: {e}");
+            std::process::exit(1);
+        });
+        assert_eq!(
+            input_prefix[4..],
+            out_prefix[4..],
+            "downsize altered a kept G1 point — the first 2^target_k monomial \
+             powers must be byte-identical to the input's"
+        );
+        eprintln!("   ✅ monomial prefix (first {keep} G1 points) byte-identical to input");
+
+        use std::io::Seek as _;
+        out_f.seek(std::io::SeekFrom::Start(0)).unwrap();
+        let mut reader = BufReader::new(out_f);
+        let roundtrip = ParamsKZG::<halo2curves::bn256::Bn256>::read(&mut reader).unwrap_or_else(
+            |e| {
+                let _ = std::fs::remove_file(&tmp_output);
+                eprintln!("   ❌ round-trip read FAILED: {e}");
+                eprintln!("      the file we wrote cannot be parsed back — do NOT use it");
+                std::process::exit(1);
+            },
+        );
+        assert_eq!(roundtrip.k(), target_k, "round-trip k mismatch");
+        assert_eq!(
+            roundtrip.get_g().len(),
+            keep,
+            "round-trip G1 count mismatch"
+        );
+        assert_eq!(roundtrip.g2(), orig_g2, "round-trip g2 mismatch");
+        assert_eq!(roundtrip.s_g2(), orig_s_g2, "round-trip s_g2 mismatch");
     }
-    .unwrap_or_else(|e| {
-        eprintln!("   ❌ round-trip read FAILED: {e}");
-        eprintln!("      the file we wrote cannot be parsed back — do NOT use it");
+    std::fs::rename(&tmp_output, &output_path).unwrap_or_else(|e| {
+        let _ = std::fs::remove_file(&tmp_output);
+        eprintln!("   ❌ failed to rename output: {e}");
         std::process::exit(1);
     });
-    assert_eq!(roundtrip.k(), target_k, "round-trip k mismatch");
-    assert_eq!(
-        roundtrip.get_g().len(),
-        keep,
-        "round-trip G1 count mismatch"
-    );
     eprintln!("   ✅ round-trip read OK (k={target_k}, {keep} G1 points)");
 
     // ── 5. Done — hand off to verify-srs. ─────────────────────────────────

@@ -13,13 +13,15 @@
 #      stub/placeholder). The VK is embedded inline in the verifier contract
 #      (axiom backend, k=21); a stub would make every proof revert with
 #      "Invalid proof". Regenerate via the axiom circuit's verifier emitter:
-#        ZKMIST_EMIT_VERIFIER=1 ZKMIST_USE_PINNED_SRS=1 \
+#        ZKMIST_RUN_CLAIM_ROUNDTRIP=1 ZKMIST_USE_PINNED_SRS=1 \
+#          ZKMIST_EMIT_VERIFIER=contracts/src/Halo2Verifier.axiom.sol \
 #          cargo test -p zkmist-circuits --test claim_evm_roundtrip -- --nocapture
 #   2. A KZG SRS:
-#        - mainnet-grade: pin KZG_SRS_URL + KZG_SRS_SHA256 in
-#          cli/src/constants.rs (see docs/kzg-srs.md), OR
-#        - dev/test only: export ZKMIST_DEV_SRS=1 (forgeable SRS; still
-#          validates the verifier code path, NOT proof soundness).
+#        - mainnet-grade (DEFAULT): pin KZG_SRS_URL + KZG_SRS_SHA256 in
+#          cli/src/constants.rs (k=23 domain, matches deployed verifier), OR
+#        - dev/test only: export ZKMIST_DEV_SRS=1 (NOTE: gen_srs(21) uses a
+#          different k=21 domain AND random trapdoor, so it requires a matching
+#          dev-SRS verifier rather than the mainnet k=23 PINNED-SRS verifier).
 #
 # Usage:
 #   ZKMIST_DEV_SRS=1 ./scripts/real-kzg-roundtrip.sh
@@ -62,7 +64,8 @@ if echo "$READINESS_OUT" | grep -q "stub/placeholder VK"; then
     die "Halo2Verifier.axiom.sol looks like a stub/placeholder VK (too few non-zero
      mstore constants). Regenerate it first via the axiom circuit's verifier
      emitter:
-       ZKMIST_EMIT_VERIFIER=1 ZKMIST_USE_PINNED_SRS=1 \
+       ZKMIST_RUN_CLAIM_ROUNDTRIP=1 ZKMIST_USE_PINNED_SRS=1 \\
+         ZKMIST_EMIT_VERIFIER=contracts/src/Halo2Verifier.axiom.sol \\
          cargo test -p zkmist-circuits --test claim_evm_roundtrip -- --nocapture"
 fi
 say "VK looks regenerated."
@@ -95,7 +98,7 @@ cargo run --release -p zkmist-cli -- gen-roundtrip-fixture --out "$FIXTURE"
 # so this is exact (the prior `wc -c)/2 - 1` was off-by-one: wc adds a newline).
 PROOF_HEX="$(grep -oP '"proof":\s*"0x\K[0-9a-f]+' "$FIXTURE" | head -1)"
 PROOF_BYTES=$(( ${#PROOF_HEX} / 2 ))
-say "Fixture ready (proof = ${PROOF_BYTES} bytes; axiom SHPLONK at k=21 is ~1376)."
+say "Fixture ready (proof = ${PROOF_BYTES} bytes; expected axiom SHPLONK is ~1376)."
 
 # ── 3. Run the on-chain round-trip in the EVM ─────────────────────────────
 say "Running RealRoundtrip Forge test (RUN_REAL_ROUNDTRIP=1)..."
@@ -111,4 +114,3 @@ fi
 
 cd "$PROJECT_ROOT"
 say "✅ Real-KZG proof verified on-chain (Claimed event + mint confirmed)."
-say "This was the first honest real-KZG → on-chain verifier round-trip."

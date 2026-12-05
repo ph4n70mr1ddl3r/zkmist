@@ -63,17 +63,39 @@ say "Pinned digest : ${CYAN}${PINNED_SHA}${NC}"
 say "Pinned URL     : ${CYAN}${PINNED_URL}${NC}"
 echo
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d' ' -f1
+  else
+    die "neither sha256sum nor shasum is installed"
+  fi
+}
+
+sha256_str() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -d' ' -f1
+  else
+    printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1
+  fi
+}
+
 # ── Assemble the source list ───────────────────────────────────────────────
-# Sources: pinned URL (network) + SRS_SOURCES (URLs or files) + default cache.
+# Sources: deployer (pinned URL + local cache) vs user-supplied (SRS_SOURCES).
 SOURCES=()
-[[ "${OFFLINE:-0}" == "1" ]] || SOURCES+=("url:${PINNED_URL}")
+SOURCE_OWNERS=()
+[[ "${OFFLINE:-0}" == "1" ]] || { SOURCES+=("url:${PINNED_URL}"); SOURCE_OWNERS+=("deployer"); }
 LOCAL_CACHE="${HOME}/.zkmist/cache/v2_axiom_srs.bin"
-[[ -f "$LOCAL_CACHE" ]] && SOURCES+=("file:${LOCAL_CACHE}")
-for s in ${SRS_SOURCES:-}; do
+[[ -f "$LOCAL_CACHE" ]] && { SOURCES+=("file:${LOCAL_CACHE}"); SOURCE_OWNERS+=("deployer"); }
+
+read -r -a USER_TOKENS <<< "${SRS_SOURCES:-}"
+for s in "${USER_TOKENS[@]}"; do
+  [[ -z "$s" ]] && continue
   case "$s" in
-    http://*|https://*) SOURCES+=("url:$s") ;;
+    http://*|https://*) SOURCES+=("url:$s"); SOURCE_OWNERS+=("user") ;;
     -*) warn "ignoring flag-like source: $s" ;;
-    *) [[ -f "$s" ]] && SOURCES+=("file:$s") || warn "source not found, skipping: $s" ;;
+    *) [[ -f "$s" ]] && { SOURCES+=("file:$s"); SOURCE_OWNERS+=("user"); } || warn "source not found, skipping: $s" ;;
   esac
 done
 
@@ -83,9 +105,12 @@ say "Checking ${#SOURCES[@]} source(s)..."
 # ── Materialize + SHA-256 each source ──────────────────────────────────────
 declare -A SEEN_SHA
 declare -a AGREEING
-for src in "${SOURCES[@]}"; do
+USER_AGREEING=0
+for idx in "${!SOURCES[@]}"; do
+  src="${SOURCES[$idx]}"
+  owner="${SOURCE_OWNERS[$idx]}"
   kind="${src%%:*}"; loc="${src#*:}"
-  out="$WORK/src_$(echo -n "$src" | sha256sum | cut -c1-16).bin"
+  out="$WORK/src_${idx}_$(sha256_str "$src" | cut -c1-16).bin"
   case "$kind" in
     url)
       if ! command -v curl >/dev/null; then warn "curl missing; skipping $loc"; continue; fi
@@ -97,11 +122,14 @@ for src in "${SOURCES[@]}"; do
       say "  · $loc"
       ;;
   esac
-  sha=$(sha256sum "$out" | cut -d' ' -f1)
+  sha=$(sha256_file "$out")
   size=$(stat -c%s "$out" 2>/dev/null || stat -f%z "$out")
   if [[ "$sha" == "$PINNED_SHA" ]]; then
     say "    ${GREEN}✓ matches pin${NC} ($size bytes)"
     AGREEING+=("$out")
+    if [[ "$owner" == "user" ]]; then
+      USER_AGREEING=$((USER_AGREEING + 1))
+    fi
   else
     die "source $loc digest MISMATCH
        got      : $sha
@@ -130,17 +158,15 @@ say "Integrity  : ${GREEN}✓${NC} all source digests == pinned KZG_SRS_SHA256"
 say "Consistency: ${GREEN}✓${NC} all sources byte-identical"
 say "Structure  : ${GREEN}✓${NC} loads as a valid k=23 halo2 ParamsKZG"
 
-# Provenance strength = number of USER-SUPPLIED sources (SRS_SOURCES). The
-# pinned URL + local cache both derive from the deployer, so they are NOT
-# independent evidence of ceremony origin.
-USER_SRC=0; for s in ${SRS_SOURCES:-}; do USER_SRC=$((USER_SRC+1)); done
+# Provenance strength = number of USER-SUPPLIED sources that actually succeeded
+# and matched the pin. The pinned URL + local cache both derive from the deployer.
 echo
-if [[ "$USER_SRC" -ge 2 ]]; then
-  say "Provenance strength: ${GREEN}STRONG${NC} — $USER_SRC user-supplied source(s) agree."
-elif [[ "$USER_SRC" -eq 1 ]]; then
-  warn "Provenance strength: WEAK — only 1 user-supplied source. Add ≥2 independent sources via SRS_SOURCES."
+if [[ "$USER_AGREEING" -ge 2 ]]; then
+  say "Provenance strength: ${GREEN}STRONG${NC} — $USER_AGREEING user-supplied source(s) agree."
+elif [[ "$USER_AGREEING" -eq 1 ]]; then
+  warn "Provenance strength: WEAK — only 1 user-supplied source agreed. Add ≥2 independent sources via SRS_SOURCES."
 else
-  warn "Provenance strength: NONE — only the deployer's own pin/cache. This validates
+  warn "Provenance strength: NONE — only the deployer's own pin/cache succeeded. This validates
        integrity + structure but NOT ceremony origin. Supply independent sources:
          SRS_SOURCES=\"<url1> <url2>\" $0"
 fi

@@ -78,20 +78,21 @@ done
 
 echo "Pre-flight checks..."
 
-# Deployer identity + balance.
-DEPLOYER=$(cast wallet address --private-key "$PRIVATE_KEY" 2>/dev/null || echo "unknown")
+# Deployer identity + balance (pass key via env, not CLI argv).
+DEPLOYER=$(ETH_PRIVATE_KEY="$PRIVATE_KEY" cast wallet address 2>/dev/null || echo "unknown")
 echo "  Deployer: $DEPLOYER"
 
-# `cast balance` returns wei as a plain decimal integer string, so a direct
-# numeric comparison against MIN_DEPLOYER_BALANCE (0.01 ether) is safe.
+# `cast balance` returns wei as a plain decimal integer string; validate digits
+# and compare using arbitrary precision (bash `-lt` overflows signed 64-bit
+# ints at >= 9.223 ETH).
 BALANCE=$(cast balance "$DEPLOYER" --rpc-url "$BASE_RPC_URL" 2>/dev/null || echo "0")
 echo "  Balance:  $(cast to-unit "$BALANCE" eth 2>/dev/null || echo "unknown") ETH"
-if [ "$BALANCE" = "0" ]; then
-    echo -e "${RED}ERROR: Deployer has no ETH on Base mainnet. Fund the wallet and retry.${NC}"
+if ! [[ "$BALANCE" =~ ^[0-9]+$ ]] || [ "$BALANCE" = "0" ]; then
+    echo -e "${RED}ERROR: Deployer has no ETH (or invalid balance '$BALANCE') on Base mainnet.${NC}"
     exit 1
 fi
 MIN_WEI=10000000000000000  # 0.01 ether — Deploy.s.sol MIN_DEPLOYER_BALANCE
-if [ "$BALANCE" -lt "$MIN_WEI" ]; then
+if awk -v b="$BALANCE" -v m="$MIN_WEI" 'BEGIN { exit !(b < m) }'; then
     echo -e "${RED}ERROR: balance < 0.01 ETH — Deploy.s.sol will revert (MIN_DEPLOYER_BALANCE).${NC}"
     exit 1
 fi
@@ -198,19 +199,19 @@ fi
 echo ""
 echo "Deploying..."
 
-# Deploy using forge script. Deploy.s.sol self-validates every linkage
-# (minter→airdrop, merkleRoot, token/verifier refs) and reverts on any mismatch.
+# Deploy using forge script. Deploy.s.sol reads PRIVATE_KEY via vm.envUint
+# and self-validates every linkage (minter→airdrop, merkleRoot, token/verifier refs).
 forge script script/Deploy.s.sol \
     --rpc-url "$BASE_RPC_URL" \
     --broadcast \
-    --private-key "$PRIVATE_KEY" \
     -vvv
 
 # ── Post-deployment: extract addresses and root ───────────────────────
 MERKLE_ROOT=$(grep 'MERKLE_ROOT =' "$CONTRACTS_DIR/script/Deploy.s.sol" | sed 's/.*= *//; s/;.*//' | tr -d ' ')
 
 BROADCAST_DIR="$CONTRACTS_DIR/broadcast/Deploy.s.sol/$EXPECTED_CHAIN_ID"
-LATEST_RUN=$(ls -t "$BROADCAST_DIR"/run-*.json 2>/dev/null | head -1)
+LATEST_RUN="$BROADCAST_DIR/run-latest.json"
+[ -f "$LATEST_RUN" ] || LATEST_RUN=""
 
 VERIFIER_ADDR=""
 TOKEN_ADDR=""
@@ -257,21 +258,29 @@ if [ -n "$VERIFIER_ADDR" ] && [ -n "$TOKEN_ADDR" ] && [ -n "$AIRDROP_ADDR" ]; th
     echo ""
     echo "Verifying contracts on Basescan (--chain $BASESCAN_CHAIN)..."
 
-    forge verify-contract "$VERIFIER_ADDR" Halo2Verifier "${VERIFY_KEY_FLAG[@]}" --chain "$BASESCAN_CHAIN" --watch 2>&1 || \
+    if forge verify-contract "$VERIFIER_ADDR" Halo2Verifier "${VERIFY_KEY_FLAG[@]}" --chain "$BASESCAN_CHAIN" --watch 2>&1; then
+        echo -e "  ${GREEN}✓${NC} Halo2Verifier verified"
+    else
         echo -e "  ${YELLOW}Verifier verification failed (check API key / manual retry)${NC}"
-    echo -e "  ${GREEN}✓${NC} Halo2Verifier verified"
+    fi
 
-    forge verify-contract "$TOKEN_ADDR" ZKMToken "${VERIFY_KEY_FLAG[@]}" --chain "$BASESCAN_CHAIN" --watch 2>&1 || \
+    if forge verify-contract "$TOKEN_ADDR" ZKMToken --constructor-args \
+        "$(cast abi-encode "constructor(address)" "$AIRDROP_ADDR")" \
+        "${VERIFY_KEY_FLAG[@]}" --chain "$BASESCAN_CHAIN" --watch 2>&1; then
+        echo -e "  ${GREEN}✓${NC} ZKMToken verified"
+    else
         echo -e "  ${YELLOW}Token verification failed (check API key / manual retry)${NC}"
-    echo -e "  ${GREEN}✓${NC} ZKMToken verified"
+    fi
 
     # ZKMAirdrop's constructor is (address token, address verifier, bytes32
     # merkleRoot) — 3 args, matching contracts/src/ZKMAirdrop.sol.
-    forge verify-contract "$AIRDROP_ADDR" ZKMAirdrop --constructor-args \
+    if forge verify-contract "$AIRDROP_ADDR" ZKMAirdrop --constructor-args \
         "$(cast abi-encode "constructor(address,address,bytes32)" "$TOKEN_ADDR" "$VERIFIER_ADDR" "$MERKLE_ROOT")" \
-        "${VERIFY_KEY_FLAG[@]}" --chain "$BASESCAN_CHAIN" --watch 2>&1 || \
+        "${VERIFY_KEY_FLAG[@]}" --chain "$BASESCAN_CHAIN" --watch 2>&1; then
+        echo -e "  ${GREEN}✓${NC} ZKMAirdrop verified"
+    else
         echo -e "  ${YELLOW}Airdrop verification failed (check API key / manual retry)${NC}"
-    echo -e "  ${GREEN}✓${NC} ZKMAirdrop verified"
+    fi
 fi
 
 # ── Save the addresses to a file for the post-deploy steps ────────────

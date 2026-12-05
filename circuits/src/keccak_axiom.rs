@@ -16,11 +16,11 @@
 //!
 //! # Cost note
 //!
-//! The algebraic (non-table) χ step makes this a heavy gadget (~5·10⁵ advice
-//! cells, MockProver k≈19). This matches the weight of the PSE bit-level
-//! Keccak; the migration's big win is the secp gadget (3700 hand-rolled lines →
-//! audited ~1.3·10⁵ cells). A lookup-table χ (as PSE `zkevm-circuits` uses)
-//! would shrink Keccak further toward the k=18 target — tracked as a follow-up.
+//! The algebraic (non-table) χ step makes this a heavy gadget (~1.69·10⁶ advice
+//! cells, MockProver k≈21 combined with secp). This matches the weight of the
+//! PSE bit-level Keccak; the migration's big win is the secp gadget (3700
+//! hand-rolled lines → audited ~1.3·10⁵ cells). A lookup-table χ (as PSE
+//! `zkevm-circuits` uses) would shrink Keccak further — tracked as a follow-up.
 
 use halo2_base::{
     gates::{GateInstructions, RangeInstructions},
@@ -84,7 +84,7 @@ fn idx(x: usize, y: usize, z: usize) -> usize {
 // ── Bit primitives ───────────────────────────────────────────────────────
 
 /// Constrain and return `a XOR b`, assuming `a, b` are constrained booleans.
-/// Uses the identity `a ⊕ b = a + b − 2ab` (3 cells: `ab`, `a+b`, `−2ab+(a+b)`).
+/// Uses the identity `a ⊕ b = a + b − 2ab` (3 FlexGate ops: `mul`, `add`, `mul_add`).
 fn xor_bit(
     ctx: &mut Context<Fr>,
     gate: &impl GateInstructions<Fr>,
@@ -130,6 +130,7 @@ pub fn keccak_f1600_rounds(
     nrounds: usize,
 ) -> Vec<AssignedValue<Fr>> {
     assert_eq!(state.len(), 1600);
+    assert!(nrounds <= ROUNDS, "nrounds ({nrounds}) exceeds {ROUNDS}");
     let gate = range.gate();
     let mut a = state;
 

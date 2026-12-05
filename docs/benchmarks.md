@@ -12,19 +12,21 @@ Measured **2026-12-05**, release build, on:
 | CPU | AMD Ryzen 9 5950X (16 cores / 32 threads) |
 | RAM | 32 GiB (27 GiB usable) |
 | Software | Rust stable (release profile), Foundry, revm via `claim_evm_roundtrip` |
-| Circuit | axiom Halo2-KZG claim circuit, **k=21**, TREE_DEPTH=26 |
+| Circuit | axiom Halo2-KZG claim circuit, **k=21** advice (`~1.69M` cells), TREE_DEPTH=26 (`k=23` production Plonk domain in deployed verifier) |
 
 ## Claim transaction (the number users pay)
 
 | Metric | Measured | How |
 |---|---|---|
-| **Claim verification gas** | **304,591** | real `Halo2Verifier.axiom.sol` (SHPLONK, BN254 ecPairing precompile) executing `ZKMAirdrop.claim`'s verifier call in revm: `ZKMIST_RUN_CLAIM_ROUNDTRIP=1 cargo test --release -p zkmist-circuits --test claim_evm_roundtrip -- --nocapture` → `gas = 304591`. SRS-independent (the VK/pairing check dominates; dev vs pinned SRS does not change on-chain gas). |
+| **Verifier only (`Halo2Verifier.verifyProof`)** | **304,591** | real `Halo2Verifier.axiom.sol` (SHPLONK, BN254 ecPairing precompile) called via revm in `claim_evm_roundtrip` |
+| **Claim execution (`ZKMAirdrop.claim()`)** | **360,653** | `ZKMAirdrop.claim()` execution gas in Foundry (`~404k` total tx gas including 21k base + 1,376-byte calldata) |
 | Proof size | 1,376 bytes | same run; matches `PROOF_LENGTH_EXPECTED` in `cli/src/constants.rs` |
-| USD cost | ~cents at typical Base gas prices (e.g. 304,591 gas × 0.1 gwei × $3k/ETH ≈ **$0.09**) | estimate — depends on Base gas price; budget ~$1 of ETH to be safe |
+| USD cost | ~cents at typical Base gas prices (e.g. ~404k tx gas × 0.1 gwei × $3k/ETH ≈ **$0.12**) | estimate — depends on Base gas price; budget ~$1 of ETH to be safe |
 
-> Historical note: earlier docs quoted 350–400K / 510K / ~600K gas. Those were
-> pre-axiom estimates (PSE-era circuit) and are **wrong for the deployed k=21
-> axiom verifier**. Use 304,591 (or re-measure and update this file).
+> Historical note: earlier docs quoted 350–400K / 510K / ~600K gas for the
+> retired PSE circuit, or quoted `304,591` (verifier-only revm gas) as the
+> full transaction cost. Actual `ZKMAirdrop.claim()` execution is **360,653** gas
+> (**~404k** total tx gas on-chain).
 
 ## Contract deployment (Base fork simulation, real verifier bytecode)
 
@@ -45,14 +47,15 @@ overhead and are not directly comparable.)
 
 | Metric | Measured | How |
 |---|---|---|
-| Peak RAM, full real-KZG round-trip | **5.5 GiB** | `/usr/bin/time -v` on `test_claim_circuit_evm_roundtrip` (includes dev-SRS generation, keygen, proving, Solidity-verifier codegen, revm verify) |
-| Wall time, same full round-trip | **34 s** | same run |
-| Proof generation alone (`zkmist prove`) | ~10–40 s | dominated by keygen + `create_proof`; scales with cores |
-| Merkle tree build (first `prove`/`fetch --no-verify=false`) | ~5–10 min on a modern multicore box, ~4–6 GB RAM (documented estimate from the CLI's streaming builder) | streaming 2^26-leaf Poseidon build, rayon-parallel |
+| Peak RAM, dev-SRS `k=21` round-trip | **5.5 GiB** | `/usr/bin/time -v` on `test_claim_circuit_evm_roundtrip` under `ZKMIST_DEV_SRS` (`k=21`) |
+| Wall time, dev-SRS `k=21` round-trip | **34 s** | same `k=21` dev-SRS run |
+| Peak RAM, mainnet `k=23` domain (`zkmist prove`) | **~20+ GiB** | mainnet proves against the universal `k=23` PSE ceremony SRS without downsizing so proofs match the `k=23` Plonk domain of deployed `Halo2Verifier.axiom.sol` |
+| Merkle tree build (first `prove`/`fetch`) | ~5–10 min on a modern multicore box, ~4–6 GB RAM (documented estimate from the CLI's streaming builder) | streaming 2^26-leaf Poseidon build, rayon-parallel |
 
-**Practical claimant floor: ~8 GB free RAM and ~6 GB disk** (2.76 GB eligibility
-list + KZG SRS cache + working space). The historical "32 GiB required"
-figure referred to the retired PSE k=23 circuit and no longer applies.
+**Practical claimant floor: ~24–32 GB free RAM and ~6 GB disk** (~2.8 GB eligibility
+list + ~1.00 GiB `v2_axiom_srs.bin` KZG SRS cache + working space) for
+mainnet proving against the deployed `k=23`-domain verifier. (`5.5 GiB` / `~8 GB`
+applies only to `ZKMIST_DEV_SRS=1` at `k=21`.)
 
 ## Eligibility list distribution
 

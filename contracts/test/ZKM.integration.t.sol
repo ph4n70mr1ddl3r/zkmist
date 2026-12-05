@@ -24,8 +24,6 @@ contract ZKMV2Integration is Test {
     bytes32 constant MERKLE_ROOT = 0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0ba;
 
     address constant DEPLOYER = address(0x1);
-    address constant CLAIMANT = address(0x2);
-    address constant RELAYER = address(0x3);
 
     function setUp() public {
         // Simulate the Deploy.s.sol flow
@@ -72,20 +70,20 @@ contract ZKMV2Integration is Test {
 
     // ── Token economics ──────────────────────────────────────────────
 
-    function test_integration_max_supply_math() public pure {
-        // Verify: MAX_SUPPLY = MAX_CLAIMS * CLAIM_AMOUNT
-        uint256 maxSupply = 10_000_000_000e18;
-        uint256 maxClaims = 1_000_000;
-        uint256 claimAmount = 10_000e18;
-        assertEq(maxClaims * claimAmount, maxSupply, "Supply math must be exact");
+    function test_integration_max_supply_math() public {
+        address predictedAirdrop = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        ZKMToken t = new ZKMToken(predictedAirdrop);
+        ZKMAirdrop a = new ZKMAirdrop(address(t), address(verifier), MERKLE_ROOT);
+        assertEq(a.MAX_CLAIMS() * a.CLAIM_AMOUNT(), t.MAX_SUPPLY(), "Supply math must be exact");
     }
 
-    function test_integration_deadline_is_2027() public pure {
-        // 2027-01-01 00:00:00 UTC
-        uint256 deadline = 1_798_761_600;
-        // Verify it's in January 2027 (between 2026-01-01 and 2028-01-01)
-        assertGt(deadline, 1_770_988_800); // 2026-01-01
-        assertLt(deadline, 1_835_029_200); // 2028-01-01
+    function test_integration_deadline_is_2027() public {
+        ZKMAirdrop a = new ZKMAirdrop(address(token), address(verifier), MERKLE_ROOT);
+        uint256 deadline = a.CLAIM_DEADLINE();
+        assertEq(deadline, 1_798_761_600);
+        // Between 2026-01-01 00:00:00 UTC and 2028-01-01 00:00:00 UTC
+        assertGt(deadline, 1_767_225_600);
+        assertLt(deadline, 1_830_297_600);
     }
 
     // ── Gas benchmarks ──────────────────────────────────────────────
@@ -115,14 +113,11 @@ contract ZKMV2Integration is Test {
     }
 
     /// @notice Regression guard for the Deploy.s.sol nonce-prediction bug.
-    /// @dev The deploy script deploys verifier → vk → token → airdrop (4 CREATEs)
+    /// @dev The deploy script deploys verifier → token → airdrop (3 CREATEs)
     ///      and must predict the airdrop address to bake it into ZKMToken's
     ///      IMMUTABLE minter. The nonce must be captured BEFORE any deployment
-    ///      and the airdrop predicted at `nonce + 3`. An earlier version read
-    ///      the nonce AFTER verifier+vk (already advanced by 2) yet still used
-    ///      `nonce + 3`, predicting an address nobody controls and reverting
-    ///      the post-deploy `token.minter() == address(airdrop)` check — a
-    ///      hard deployment blocker. This test locks the corrected pattern.
+    ///      and the airdrop predicted at `nonce + 2`. This test locks the
+    ///      corrected pattern.
     function test_integration_deploy_nonce_prediction_matches_script() public {
         vm.startPrank(DEPLOYER);
 

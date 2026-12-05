@@ -7,15 +7,16 @@
 //!   - Anomaly detection (surge, supply mismatch)
 //!
 //! Usage:
-//!   cargo run -p zkmist-tools --bin monitor -- <airdrop_address> [OPTIONS]
+//!   cargo run -p zkmist-tools --features monitoring --bin monitor -- <airdrop_address> [OPTIONS]
 //!
 //! Options:
 //!   --rpc <url>        RPC URL (default: https://mainnet.base.org)
 //!   --interval <secs>  Polling interval in seconds (default: 60)
 //!   --once             Run once and exit (default: continuous)
 
+use alloy::eips::BlockId;
 use alloy::network::Ethereum;
-use alloy::primitives::Address;
+use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::sol;
 
@@ -43,6 +44,7 @@ sol! {
 }
 
 const DEFAULT_RPC: &str = "https://mainnet.base.org";
+const EXPECTED_CHAIN_ID: u64 = 8453;
 const CLAIM_AMOUNT_ZKM: u128 = 10_000;
 const WEI_PER_ZKM: u128 = 1_000_000_000_000_000_000;
 
@@ -90,6 +92,10 @@ fn main() {
                     eprintln!("invalid --interval value '{v}' (expected seconds)");
                     std::process::exit(1);
                 });
+                if interval_secs == 0 {
+                    eprintln!("--interval must be >= 1 second");
+                    std::process::exit(1);
+                }
                 i += 2;
             }
             "--once" => {
@@ -108,6 +114,18 @@ fn main() {
     rt.block_on(async move {
         let url: reqwest::Url = rpc_url.parse().expect("Invalid RPC URL");
         let provider = ProviderBuilder::new().connect_http(url);
+
+        match provider.get_chain_id().await {
+            Ok(cid) if cid != EXPECTED_CHAIN_ID => {
+                eprintln!(
+                    "⚠️  WARNING: connected RPC chain_id={cid} (expected Base {EXPECTED_CHAIN_ID})"
+                );
+            }
+            Err(e) => {
+                eprintln!("⚠️  WARNING: could not query RPC chain_id: {e}");
+            }
+            _ => {}
+        }
 
         eprintln!("╔══════════════════════════════════════════════════╗");
         eprintln!("║  ZKMist On-Chain Monitor                         ║");
@@ -128,6 +146,7 @@ fn main() {
         // "have we polled before" from "is the baseline nonzero".
         let mut prev_claims: Option<u64> = None;
 
+        let mut had_once_error = false;
         loop {
             match poll_state(&provider, airdrop_addr).await {
                 Ok(state) => {
@@ -136,13 +155,16 @@ fn main() {
                         .unwrap_or(0);
                     prev_claims = Some(state.total_claims);
 
+                    let supply_zkm_f64 =
+                        state.on_chain_supply_wei.to::<u128>() as f64 / (WEI_PER_ZKM as f64);
                     let timestamp = chrono_now();
                     eprintln!(
-                        "[{}] claims={} remaining={} supply={:.1}M ZKM status={}",
+                        "[{}] block={} claims={} remaining={} supply={:.1}M ZKM status={}",
                         timestamp,
+                        state.block_number,
                         state.total_claims,
                         state.claims_remaining,
-                        state.on_chain_supply_zkm as f64 / 1e6,
+                        supply_zkm_f64 / 1e6,
                         if state.is_open {
                             "OPEN"
                         } else if state.total_claims >= 1_000_000 {
@@ -156,41 +178,43 @@ fn main() {
                         eprintln!("  ↳ {} new claims this interval", claims_delta);
                     }
 
-                    // Anomaly detection
                     if claims_delta > 10_000 {
                         eprintln!("  ⚠️  ALERT: >10,000 claims in one interval (surge detected)");
                     }
 
-                    // Anomaly detection: ZKMAirdrop mints exactly CLAIM_AMOUNT
-                    // (10,000 ZKM) per claim, and ZKMToken supports burn()/burnFrom()
-                    // which only ever REDUCE totalSupply. So a sound system can NEVER
-                    // have on-chain supply ABOVE claims × CLAIM_AMOUNT — that would
-                    // mean over-minting (a real exploit). Supply BELOW that line is
-                    // simply tokens that have been burned (legitimate), not a mismatch.
-                    // The previous `!=` comparison fired a false-positive ALERT on
-                    // every burn; only flag the genuinely-impossible over-mint case.
-                    let expected_supply = state.total_claims as u128 * CLAIM_AMOUNT_ZKM;
-                    if state.on_chain_supply_zkm > expected_supply {
+                    // Exact wei comparison (no 10^18 integer division truncation)
+                    // at a single pinned block (no cross-block race).
+                    let expected_supply_wei = U256::from(state.total_claims)
+                        * U256::from(CLAIM_AMOUNT_ZKM)
+                        * U256::from(WEI_PER_ZKM);
+                    if state.on_chain_supply_wei > expected_supply_wei {
                         eprintln!(
-                            "  ⚠️  ALERT: over-mint detected! on-chain={} ZKM > expected={} ZKM (claims × {})",
-                            state.on_chain_supply_zkm, expected_supply, CLAIM_AMOUNT_ZKM
+                            "  ⚠️  ALERT: over-mint detected! on-chain={} wei > expected={} wei",
+                            state.on_chain_supply_wei, expected_supply_wei
                         );
-                    } else if state.on_chain_supply_zkm < expected_supply {
-                        // Burns only reduce supply, so the gap is burned ZKM — not
-                        // an anomaly. Reported info-level (mirrors cmd_status).
-                        let burned = expected_supply - state.on_chain_supply_zkm;
+                    } else if state.on_chain_supply_wei < expected_supply_wei {
+                        let burned_wei = expected_supply_wei - state.on_chain_supply_wei;
+                        let burned_zkm = burned_wei / U256::from(WEI_PER_ZKM);
                         eprintln!(
-                            "  ℹ️  {} ZKM burned so far (minted {} ZKM, on-chain {} ZKM)",
-                            burned, expected_supply, state.on_chain_supply_zkm
+                            "  ℹ️  {} ZKM ({} wei) burned so far (minted {} ZKM)",
+                            burned_zkm,
+                            burned_wei,
+                            state.total_claims as u128 * CLAIM_AMOUNT_ZKM
                         );
                     }
                 }
                 Err(e) => {
                     eprintln!("[{}] ⚠️  Poll failed: {}", chrono_now(), e);
+                    if once {
+                        had_once_error = true;
+                    }
                 }
             }
 
             if once {
+                if had_once_error {
+                    std::process::exit(1);
+                }
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
@@ -199,73 +223,60 @@ fn main() {
 }
 
 struct ChainState {
+    block_number: u64,
     total_claims: u64,
     claims_remaining: u64,
     is_open: bool,
-    on_chain_supply_zkm: u128,
+    on_chain_supply_wei: U256,
 }
 
 async fn poll_state<P>(provider: &P, airdrop_addr: Address) -> Result<ChainState, String>
 where
     P: Provider<Ethereum> + Clone,
 {
-    // Clone the provider into each contract instance. In alloy 1.x
-    // `RootProvider<N: Network>` is generic over the *network* only (not the
-    // transport); the previous signature `RootProvider<Http<reqwest::Client>>`
-    // passed the TRANSPORT as the network type parameter, so the tool failed
-    // to compile (`Http<reqwest::Client>: Network` not satisfied) — leaving the
-    // documented on-chain `monitor` binary broken. Taking `&P: Provider` lets
-    // `connect_http`'s concrete return type flow in without naming it, and the
-    // owned clones satisfy the generated `#[sol(rpc)]` instance's `P: Provider`
-    // bound (there is no `impl Provider for &P`).
+    let block_number = provider
+        .get_block_number()
+        .await
+        .map_err(|e| format!("get_block_number: {}", e))?;
+    let block_id = BlockId::number(block_number);
+
     let airdrop = IZKMMonitor::new(airdrop_addr, provider.clone());
 
-    let total_claims_u256 = airdrop
-        .totalClaims()
-        .call()
-        .await
-        .map_err(|e| format!("totalClaims: {}", e))?;
+    let c_claims = airdrop.totalClaims().block(block_id);
+    let c_rem = airdrop.claimsRemaining().block(block_id);
+    let c_open = airdrop.isClaimWindowOpen().block(block_id);
+    let c_token = airdrop.token().block(block_id);
+    let (total_claims_res, claims_remaining_res, is_open_res, token_addr_res) =
+        tokio::join!(c_claims.call(), c_rem.call(), c_open.call(), c_token.call());
+
+    let total_claims_u256 = total_claims_res.map_err(|e| format!("totalClaims: {}", e))?;
     let total_claims: u64 = total_claims_u256
         .try_into()
         .map_err(|e: alloy::primitives::ruint::FromUintError<u64>| format!("overflow: {}", e))?;
 
-    let claims_remaining_u256 = airdrop
-        .claimsRemaining()
-        .call()
-        .await
-        .map_err(|e| format!("claimsRemaining: {}", e))?;
+    let claims_remaining_u256 =
+        claims_remaining_res.map_err(|e| format!("claimsRemaining: {}", e))?;
     let claims_remaining: u64 = claims_remaining_u256
         .try_into()
         .map_err(|e: alloy::primitives::ruint::FromUintError<u64>| format!("overflow: {}", e))?;
 
-    let is_open = airdrop
-        .isClaimWindowOpen()
-        .call()
-        .await
-        .map_err(|e| format!("isClaimWindowOpen: {}", e))?;
+    let is_open = is_open_res.map_err(|e| format!("isClaimWindowOpen: {}", e))?;
+    let token_addr = token_addr_res.map_err(|e| format!("token: {}", e))?;
 
-    let token_addr = airdrop
-        .token()
-        .call()
-        .await
-        .map_err(|e| format!("token: {}", e))?;
     let token = IZKMTokenMonitor::new(token_addr, provider.clone());
-
     let supply_wei = token
         .totalSupply()
+        .block(block_id)
         .call()
         .await
         .map_err(|e| format!("totalSupply: {}", e))?;
-    let supply_u128: u128 = supply_wei
-        .try_into()
-        .map_err(|e: alloy::primitives::ruint::FromUintError<u128>| format!("overflow: {}", e))?;
-    let supply_zkm = supply_u128 / WEI_PER_ZKM;
 
     Ok(ChainState {
+        block_number,
         total_claims,
         claims_remaining,
         is_open,
-        on_chain_supply_zkm: supply_zkm,
+        on_chain_supply_wei: supply_wei,
     })
 }
 

@@ -20,8 +20,9 @@ default = []
 [dev-dependencies]
 rand = "0.8"
 hex = "0.4"
+sha2 = "0.10"
 group = "0.13"
 ark-bn254 = "0.5"
 ark-ff = "0.5"
-snark-verifier-sdk = { git = "https://github.com/axiom-crypto/snark-verifier.git", features = ["revm"] }
+snark-verifier-sdk = { git = "https://github.com/axiom-crypto/snark-verifier.git", rev = "bbfcc721d714bea0d44a27c8fc6c4736e73ca853", features = ["revm"] }
 zkmist-merkle-tree = { path = "../merkle-tree" }

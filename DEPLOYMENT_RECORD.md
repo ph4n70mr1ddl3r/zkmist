@@ -1,8 +1,10 @@
 # ZKMist Base Mainnet Deployment Record
 
 > **Canonical, committed record of the Base mainnet deployment.** This file is
-> version-controlled; the scratch copy `.mainnet-addresses.txt` and
-> `contracts/broadcast/` remain gitignored. If a future deployment ever happens,
+> version-controlled, and the Foundry broadcast log
+> (`contracts/broadcast/Deploy.s.sol/8453/run-latest.json`) is committed via
+> `!broadcast/` in `contracts/.gitignore` (only local scratch copies such as
+> `.mainnet-addresses.txt` remain gitignored). If a future deployment ever happens,
 > append a new section — never rewrite history here.
 
 ## Base mainnet (chain ID 8453) — 2026-07-06 12:17:06 UTC
@@ -13,6 +15,8 @@
 | Blocks | 48,275,437 (verifier) → 48,275,438 (token) → 48,275,440 (airdrop) |
 | Deployer | `0x5ccb696DC7e269fA6D7EC56eE293f7AB37ead12E` |
 | Deploy method | `forge script script/Deploy.s.sol` via `scripts/mainnet-deploy.sh` |
+| Total deploy gas | `4,542,049` (`2,293,964` verifier + `1,143,836` token + `1,104,249` airdrop) |
+| Explorer verification | Contracts match local `contracts/out/` bytecode byte-for-byte; `scripts/mainnet-deploy.sh` runs Basescan verification when `BASESCAN_API_KEY` is provided (not recorded in broadcast JSON) |
 
 ### Contracts (immutable — no owner, no admin, no pause, no upgrade)
 
@@ -34,7 +38,7 @@ post-deployment by the script.)
 | Claim amount | 10,000 ZKM (10,000e18) | `ZKMAirdrop.CLAIM_AMOUNT` |
 | Max claims | 1,000,000 | `ZKMAirdrop.MAX_CLAIMS` |
 | Claim deadline | 1,798,761,600 (2027-01-01 00:00:00 UTC) | `ZKMAirdrop.CLAIM_DEADLINE` |
-| On-chain verifier artifact | `contracts/src/Halo2Verifier.axiom.sol`, SHA-256 `0f07addf55779f5e451bcf5da1c4c391c063b84844764bc43c351d462ee02345` | byte-pinned by the readiness checker (`MAINNET_VERIFIER_SHA256`, check `[1f/8]`); carries the `PINNED-SRS VERIFIER` banner |
+| On-chain verifier artifact | `contracts/src/Halo2Verifier.axiom.sol`, SHA-256 `0f07addf55779f5e451bcf5da1c4c391c063b84844764bc43c351d462ee02345` | byte-pinned by the readiness checker (`MAINNET_VERIFIER_SHA256`, check `[1f/8]`); carries the `PINNED-SRS VERIFIER` banner (`k=21` advice / `k=23` Plonk domain, 571 non-zero VK `mstore` constants) |
 | KZG SRS trust root | PSE ppot round-0080 (k=23), SHA-256 `fbf3a497b2e2455f72647da0094389b49bd0726c44f28cbbff169ff9d254efed` | `KZG_SRS_SHA256` / `KZG_SRS_URL` in `cli/src/constants.rs` |
 | Eligibility list | Release tag `v1.0.0-eligibility` (66 assets, 2.76 GB) | `ELIGIBILITY_RELEASE_TAG` / `GITHUB_REPO` in `cli/src/constants.rs` |
 

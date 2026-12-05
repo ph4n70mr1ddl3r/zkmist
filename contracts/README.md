@@ -23,7 +23,7 @@ forge build
 ```shell
 forge test          # Unit tests
 forge test -vv      # With gas reports
-forge test --match-contract ZKME2E  # End-to-end integration tests
+forge test --match-contract ZKMV2E2ETest  # End-to-end integration tests
 ```
 
 ### Deploy
@@ -42,7 +42,7 @@ forge script script/Deploy.s.sol --rpc-url $BASE_RPC_URL --broadcast
 - **Fully immutable**: No admin, no owner, no pause, no upgrade
 - **100% community-owned**: All tokens minted on claim, zero team allocation
 - **Privacy-preserving**: ZK proofs hide the qualified address from on-chain observers — it is never linked to the recipient address on-chain
-- **Gas-efficient**: ≈**305K gas per claim** (measured 2026-12-05 on the real deployed verifier — canonical numbers in [../docs/benchmarks.md](../docs/benchmarks.md))
+- **Gas-efficient**: ≈**305K verifier-only / 361K `claim()` execution / ~404K total tx gas** (measured on the real deployed verifier — canonical numbers in [../docs/benchmarks.md](../docs/benchmarks.md))
 - **Proof system**: Halo2-KZG (axiom stack, SHPLONK) using BN254 (ecPairing precompile)
 - **Deployed**: LIVE on Base mainnet since 2026-07-06 — [../DEPLOYMENT_RECORD.md](../DEPLOYMENT_RECORD.md)
 

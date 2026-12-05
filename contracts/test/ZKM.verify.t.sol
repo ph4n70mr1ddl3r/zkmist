@@ -30,9 +30,11 @@ import {Halo2Verifier} from "../src/Halo2Verifier.axiom.sol";
 ///   • Opted in (`PROOF_FILE=<path>`): HARD GATE — a missing file or a failed
 ///     verify REVERTS (no silent pass).
 ///
-/// Run directly:
+/// Run directly (override MERKLE_ROOT for synthetic fixtures whose root differs
+/// from KNOWN_MERKLE_ROOT):
 ///
 ///     PROOF_FILE=fixtures/real_roundtrip.json \
+///       MERKLE_ROOT=0x1e415cba01e2b58790f0a9677ad144406e250f68356b1b76c61da1497517b4b8 \
 ///       forge test --match-contract ProofVerifier -vvv
 ///
 /// `zkmist verify` drives this. It stages the proof under `contracts/fixtures/`
@@ -47,8 +49,7 @@ contract ProofVerifier is Test {
     /// single source of truth on the CLI side). Mirrored here so a default
     /// `verify` needs no extra env. Override with `MERKLE_ROOT=0x...` to verify
     /// a proof generated against a non-production tree (dev/test).
-    string internal constant KNOWN_MERKLE_ROOT =
-        "0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0ba";
+    string internal constant KNOWN_MERKLE_ROOT = "0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0ba";
 
     bool internal _armed;
     string internal _json;

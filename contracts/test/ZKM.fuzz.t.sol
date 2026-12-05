@@ -91,20 +91,31 @@ contract ZKMV2FuzzTest is Test {
 
     // ── Airdrop fuzz tests ───────────────────────────────────────────────
 
-    /// @dev Claim window status is consistent
-    function testFuzz_claim_window_consistency(uint256 totalClaims) public {
-        vm.assume(totalClaims <= 1_000_000);
+    /// @dev Claim window status tracks block.timestamp and totalClaims consistently
+    function testFuzz_claim_window_consistency(uint256 timestamp, uint256 simulatedClaims) public {
+        simulatedClaims = bound(simulatedClaims, 0, airdrop.MAX_CLAIMS() + 10);
+        // Warp across pre- and post-deadline timestamps (avoid overflow near u256::MAX).
+        timestamp = bound(timestamp, 1_700_000_000, 1_900_000_000);
 
-        // Simulate claims by directly setting the counter (bypassing proof check)
-        // This tests the view function logic independently
-        bool shouldBeOpen = totalClaims < 1_000_000;
-        // Note: can't directly set totalClaims, but we can test the logic:
-        uint256 remaining = totalClaims >= 1_000_000 ? 0 : 1_000_000 - totalClaims;
-        if (totalClaims >= 1_000_000) {
-            assertEq(remaining, 0);
-        } else {
-            assertGt(remaining, 0);
-        }
+        vm.warp(timestamp);
+        vm.store(address(airdrop), bytes32(uint256(0)), bytes32(simulatedClaims));
+
+        bool expectedOpen = timestamp < airdrop.CLAIM_DEADLINE() && simulatedClaims < airdrop.MAX_CLAIMS();
+        assertEq(airdrop.isClaimWindowOpen(), expectedOpen);
+
+        uint256 expectedRemaining = simulatedClaims >= airdrop.MAX_CLAIMS() ? 0 : airdrop.MAX_CLAIMS() - simulatedClaims;
+        assertEq(airdrop.claimsRemaining(), expectedRemaining);
+    }
+
+    /// @dev Nullifiers >= BN254 scalar field order F_Q are always rejected
+    function testFuzz_out_of_field_nullifier_rejected(uint256 rawNullifier, address recipient) public {
+        vm.assume(recipient != address(0));
+        uint256 fQ = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
+        uint256 outOfField = bound(rawNullifier, fQ, type(uint256).max);
+        bytes memory fakeProof = new bytes(1376);
+
+        vm.expectRevert("Nullifier out of field");
+        airdrop.claim(fakeProof, bytes32(outOfField), recipient);
     }
 
     /// @dev Zero recipient always rejected (checked before proof length)

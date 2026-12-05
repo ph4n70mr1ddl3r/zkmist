@@ -97,8 +97,8 @@ fn main() {
                 );
                 return;
             }
-            other if other.starts_with("--") => {
-                eprintln!("Unknown: {}", other);
+            other if other.starts_with('-') => {
+                eprintln!("Unknown option: {}", other);
                 std::process::exit(1);
             }
             // Bare positional args are also accepted as file paths.
@@ -136,38 +136,55 @@ fn main() {
             path.display()
         );
 
-        // 1. Read raw bytes + SHA-256 (over the EXACT bytes the prover will read).
-        // 1. Read raw bytes + SHA-256 (over the EXACT bytes the prover will read).
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("  ❌ cannot read file: {}", e);
+        // 1. Stream raw bytes for SHA-256 and check header + trailing bytes.
+        let file_size = std::fs::metadata(path)
+            .unwrap_or_else(|e| {
+                eprintln!("  ❌ cannot stat file: {}", e);
                 std::process::exit(1);
-            }
-        };
-        let size_mb = bytes.len() as f64 / (1024.0 * 1024.0);
+            })
+            .len();
+        let size_mb = file_size as f64 / (1024.0 * 1024.0);
         let digest_hex: String = {
+            use std::io::Read as _;
+            let mut f = std::fs::File::open(path).unwrap_or_else(|e| {
+                eprintln!("  ❌ cannot open file: {}", e);
+                std::process::exit(1);
+            });
             let mut h = Sha256::new();
-            h.update(&bytes);
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = f.read(&mut buf).unwrap_or_else(|e| {
+                    eprintln!("  ❌ read failed: {}", e);
+                    std::process::exit(1);
+                });
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
             h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
         };
-        eprintln!("  file size:    {:.1} MiB ({} bytes)", size_mb, bytes.len());
+        eprintln!("  file size:    {:.1} MiB ({} bytes)", size_mb, file_size);
         eprintln!("  SHA-256:      {}", digest_hex);
 
-        // 2. Pre-flight: peek the header `k` and reject a value that would
-        //    make `ParamsKZG::read` allocate hundreds of GiB (or panic on a
-        //    32-bit `1<<k` shift) BEFORE we hand the file to halo2. This tool
-        //    exists to report an untrusted file's `k`; OOMing on a corrupted /
-        //    planted header (disk rot, a partial write, a tampered file, or the
-        //    far more common truncated download) instead of printing it would
-        //    defeat its purpose. Same bug class as the prover's
-        //    `reject_untrusted_cache_oversized_k`; see `srs_guard.rs`.
-        // 3. Parse as halo2 params via the SAME path the prover uses. This both
-        //    confirms the file is a genuine halo2 params file AND surfaces the
-        //    embedded k (which the prover allocates against — see ensure_params_k).
+        // 2. Pre-flight: peek header k before ParamsKZG::read and verify no trailing garbage.
+        let mut consumed_bytes = 0u64;
         let params = {
+            use std::io::{Read as _, Seek as _, SeekFrom};
             let label = path.display().to_string();
-            if let Err(e) = srs_guard::peek_and_bound_params_k(&bytes, &label) {
+            let mut f = std::fs::File::open(path).unwrap_or_else(|e| {
+                eprintln!("  ❌ cannot open file: {}", e);
+                std::process::exit(1);
+            });
+            let mut hdr = [0u8; 4];
+            if let Err(e) = f.read_exact(&mut hdr) {
+                eprintln!("  ❌ failed to read 4-byte k header: {e}");
+                any_k_mismatch = true;
+                eprintln!();
+                continue;
+            }
+            let k_hdr = u32::from_le_bytes(hdr);
+            if let Err(e) = srs_guard::check_params_k(k_hdr, file_size, &label) {
                 eprintln!("  ❌ {}", e);
                 eprintln!(
                     "     (refused before ParamsKZG::read — it would have allocated huge memory)"
@@ -176,8 +193,14 @@ fn main() {
                 eprintln!();
                 continue;
             }
-            let mut reader = BufReader::new(&bytes[..]);
-            ParamsKZG::<halo2curves::bn256::Bn256>::read(&mut reader).map_err(|e| e.to_string())
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let mut reader = BufReader::new(f);
+            let res = ParamsKZG::<halo2curves::bn256::Bn256>::read(&mut reader)
+                .map_err(|e| e.to_string());
+            if res.is_ok() {
+                consumed_bytes = reader.stream_position().unwrap_or(0);
+            }
+            res
         };
         let params = match params {
             Ok(p) => p,
@@ -204,6 +227,13 @@ fn main() {
         eprintln!("  k:            {}  (n = 2^k = {} rows)", k, n);
         eprintln!("  G1 points:    {}  (expected = {} = 2^k)", g1_count, n);
 
+        if consumed_bytes != file_size {
+            eprintln!(
+                "  ❌ Trailing/unexpected byte count: ParamsKZG::read consumed {consumed_bytes} B, file is {file_size} B"
+            );
+            any_k_mismatch = true;
+        }
+
         if k == expect_k {
             eprintln!(
                 "  k check:      ✅ k={} matches expected SRS k (universal ceremony transcript)",
@@ -218,18 +248,17 @@ fn main() {
                 "    The pinned production SRS is the k={} universal PSE ceremony transcript.",
                 expect_k
             );
-            eprintln!(
-                "    (The axiom circuit itself runs at k=21 and only needs srs_k >= 21, so a"
-            );
-            eprintln!(
-                "     k={} file would still verify on-chain; this check confirms the file IS",
-                k
-            );
-            eprintln!(
-                "     the k={} transcript, not a different-sized SRS. Pass --expect-k to",
-                expect_k
-            );
-            eprintln!("     verify a different target, or truncate-srs to downsize.)");
+            if k < 21 {
+                eprintln!(
+                    "    (k={} is ALSO too small for the k=21/k=23 claim circuit — it cannot serve proofs.)",
+                    k
+                );
+            } else {
+                eprintln!(
+                    "    (The deployed mainnet Halo2Verifier expects k=23; pass --expect-k to"
+                );
+                eprintln!("     verify a different target, or truncate-srs to downsize.)");
+            }
             any_k_mismatch = true;
         }
 

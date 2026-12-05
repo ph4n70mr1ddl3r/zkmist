@@ -1,12 +1,14 @@
 //! ZKMist CLI — claim tool for the ZKMist airdrop
 //!
 //! Commands:
-//!   zkmist fetch    — Download eligibility list from GitHub Releases
-//!   zkmist prove    — Generate Halo2-KZG ZK proof locally
-//!   zkmist submit   — Submit proof to ZKMAirdrop contract
-//!   zkmist verify   — Verify proof locally
-//!   zkmist check    — Check if address is eligible
-//!   zkmist status   — Show claim window status
+//!   zkmist fetch                  — Download eligibility list from GitHub Releases
+//!   zkmist prove                  — Generate Halo2-KZG ZK proof locally
+//!   zkmist submit                 — Submit proof to ZKMAirdrop contract
+//!   zkmist verify                 — Verify proof locally via on-chain Halo2Verifier
+//!   zkmist check                  — Check if address is eligible
+//!   zkmist status                 — Show claim window status
+//!   zkmist bench                  — Benchmark Merkle build + Halo2-KZG proving
+//!   zkmist gen-roundtrip-fixture  — Generate Foundry real-KZG roundtrip fixture
 
 mod abi;
 mod commands;
@@ -59,7 +61,7 @@ enum Commands {
         /// RPC URL (defaults to Base public RPC)
         #[arg(long)]
         rpc_url: Option<String>,
-        /// Private key for transaction (hidden prompt if not provided)
+        /// Private key for transaction (⚠️ visible in `ps`/shell history — prefer prompt or `--key-file`)
         #[arg(long)]
         private_key: Option<String>,
         /// Read submitter's private key from file instead of prompt.
@@ -91,8 +93,8 @@ enum Commands {
         rpc_url: Option<String>,
     },
 
-    /// Benchmark proving pipeline: times key generation and proof creation.
-    /// Runs the proving pipeline without writing to disk. Useful for measuring
+    /// Benchmark proving pipeline: times key generation and proof creation
+    /// (writes temporarily to an auto-cleaned directory). Useful for measuring
     /// proving time on reference hardware.
     ///
     /// The proof itself always uses a full-depth (TREE_DEPTH=26) Merkle path,
@@ -250,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn test_eip55_rejects_zero_address() {
+    fn test_eip55_accepts_zero_address() {
         let result = validate_address_checksum("0x0000000000000000000000000000000000000000");
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), [0u8; 20]);

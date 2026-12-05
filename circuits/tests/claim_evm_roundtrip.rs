@@ -215,6 +215,30 @@ fn test_claim_circuit_evm_roundtrip() {
                 }),
         };
         eprintln!("[roundtrip] loading PINNED SRS ({p}) for the k={K} circuit...");
+        // Verify SHA-256 against the pinned production PSE SRS hash so a
+        // toxic-waste dev SRS can never accidentally be stamped PINNED-SRS.
+        const PINNED_SRS_SHA256: &str =
+            "fbf3a497b2e2455f72647da0094389b49bd0726c44f28cbbff169ff9d254efed";
+        if std::env::var("ZKMIST_ALLOW_UNVERIFIED_SRS").as_deref() != Ok("1") {
+            use sha2::{Digest as _, Sha256};
+            use std::io::Read as _;
+            let mut hf = std::fs::File::open(&p).expect("open pinned SRS for SHA-256");
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = hf.read(&mut buf).expect("read pinned SRS");
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let got = hex::encode(hasher.finalize());
+            assert_eq!(
+                got, PINNED_SRS_SHA256,
+                "SRS file {p} does not match pinned KZG_SRS_SHA256 ({PINNED_SRS_SHA256}). \
+                 Refusing to run as PINNED-SRS."
+            );
+        }
         let f = std::fs::File::open(&p).expect("open pinned SRS");
         let params =
             ParamsKZG::<Bn256>::read(&mut std::io::BufReader::new(f)).expect("read pinned SRS");
@@ -268,7 +292,7 @@ fn test_claim_circuit_evm_roundtrip() {
         let banner = if pinned {
             "/// @dev PINNED-SRS VERIFIER — generated against the file pinned by\n\
 ///      `KZG_SRS_SHA256` (~/.zkmist/cache/v2_params_k23.bin, derived from\n\
-///      ppot_0080_23.ptau). PROVENANCE CONFIRMED: `tools/verify_srs_from_ptau.rs`\n\
+///      ppot_0080_23.ptau). PROVENANCE CONFIRMED: `tools/src/verify_srs_from_ptau.rs`\n\
 ///      verifies every τ-power and G2 point is byte-identical to the public\n\
 ///      beaconed PSE ceremony transcript (round 0080, randao beacon from\n\
 ///      Ethereum slot 7,325,000). The deployer did NOT substitute a toxic-waste\n\

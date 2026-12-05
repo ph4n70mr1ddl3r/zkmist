@@ -130,10 +130,11 @@ pub fn pubkey_from_privkey(
     scalar_limbs: Vec<AssignedValue<Fr>>,
 ) -> EcPoint<Fr, ProperCrtUint<Fr>> {
     let g = Secp256k1Affine::generator();
-    // max_bits = LIMB_BITS (per-chunk width); the full scalar is
-    // LIMB_BITS * scalar_limbs.len() = 256 bits. (The handoff's "max_bits=256"
-    // would violate halo2-ecc's `max_bits <= F::NUM_BITS` (=254) assert; the
-    // scalar MUST be chunked — one limb per chunk.)
+    // max_bits = LIMB_BITS (per-chunk width); the 3 limbs span
+    // LIMB_BITS * scalar_limbs.len() = 264 bits (and `enforce_scalar_less_than_n`
+    // constrains the scalar `< n_secp256k1`, i.e. 256 bits). (The handoff's
+    // "max_bits=256" would violate halo2-ecc's `max_bits <= F::NUM_BITS` (=254)
+    // assert; the scalar MUST be chunked — one limb per chunk.)
     ecc.fixed_base_scalar_mult::<Secp256k1Affine>(ctx, &g, scalar_limbs, LIMB_BITS, WINDOW_BITS)
 }
 

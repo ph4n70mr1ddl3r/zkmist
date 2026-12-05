@@ -1,17 +1,18 @@
 # ZKMist (ZKM) — Step-by-Step Claim Guide
 
-> **ZKMist** uses Halo2-KZG custom circuits for privacy-preserving claims.
-> Proof generation takes **~10-40 seconds** on any modern multicore CPU
-> (measured 2026-12-05 — see [docs/benchmarks.md](./docs/benchmarks.md)).
-> See [V2_PLAN.md](./V2_PLAN.md) for architecture details.
+> **Live on Base mainnet (Chain ID `8453`) — Open-Source & Unaudited.**
+>
+> ZKMist contracts (`ZKMAirdrop`, `ZKMToken`, `Halo2Verifier`) are deployed and immutable on Base mainnet with **no admin keys, no pause switch, and no upgrade path**. The stack has automated Rust and Foundry tests, **not** a formal third-party audit. Never paste your Ethereum private key into any website — ZKMist has **no official web claiming UI**; generate proofs locally from open-source code only.
+>
+> For circuit architecture and benchmarks, see [V2_PLAN.md](./V2_PLAN.md) and [docs/benchmarks.md](./docs/benchmarks.md).
 
-A detailed walkthrough for claiming your **10,000 ZKM** tokens via the ZKMist privacy-preserving airdrop on Base.
+A walkthrough for claiming **10,000 ZKM** tokens via the ZKMist Halo2-KZG privacy-preserving airdrop on Base.
 
 ---
 
 ## Table of Contents
 
-1. [Overview](#1-overview)
+1. [Overview & Live Contracts](#1-overview--live-contracts)
 2. [Am I Eligible?](#2-am-i-eligible)
 3. [Prerequisites](#3-prerequisites)
 4. [Installation](#4-installation)
@@ -28,33 +29,41 @@ A detailed walkthrough for claiming your **10,000 ZKM** tokens via the ZKMist pr
 
 ---
 
-## 1. Overview
+## 1. Overview & Live Contracts
 
-**ZKMist (ZKM)** is a fully community-owned, privacy-preserving ERC-20 token on **Base** (chain ID: 8453).
+**ZKMist (ZKM)** is a community-owned, privacy-preserving ERC-20 token on **Base** (chain ID `8453`).
 
-- **~64.1 million** Ethereum addresses are eligible
-- Each claimant receives exactly **10,000 ZKM**
+- **64,116,228** Ethereum mainnet addresses are eligible
+- Each claimant receives exactly **10,000 ZKM** (`10,000 * 10^18` wei)
 - Claims are **anonymous** — your qualifying address is never revealed on-chain
-- **First-come, first-served** — only **1,000,000 claims** are available
-- Claim deadline: **2027-01-01 00:00:00 UTC**
-- No team allocation, no investors, no pre-mine. 100% goes to claimants.
+- **First-come, first-served** — capped at **1,000,000 claims** (10B ZKM max theoretical supply)
+- Claim deadline: **2027-01-01 00:00:00 UTC** (`1798761600`)
+- No team allocation, no investors, no pre-mine, and no admin functions
+
+| Component | Base Mainnet Value |
+|-----------|--------------------|
+| **ZKMAirdrop** | [`0x4c750652C84Ce52215c093Bd693f63DefDbAe14a`](https://basescan.org/address/0x4c750652C84Ce52215c093Bd693f63DefDbAe14a) |
+| **ZKMToken (ZKM)** | [`0xdd602129a871558d83c2517dc0e891db8f7efe0e`](https://basescan.org/address/0xdd602129a871558d83c2517dc0e891db8f7efe0e) |
+| **Halo2Verifier** | [`0x748a45244865a393f8b6300a3d1c7c15fb7b786c`](https://basescan.org/address/0x748a45244865a393f8b6300a3d1c7c15fb7b786c) |
+| **Merkle Root** | `0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0ba` |
+| **Deploy Block** | `48275440` (2026-07-06) |
 
 ---
 
 ## 2. Am I Eligible?
 
-You are eligible if your Ethereum mainnet address meets **both** criteria:
+You are eligible if your Ethereum L1 mainnet address meets **both** criteria:
 
 | Criterion | Requirement |
 |-----------|-------------|
-| **Total gas fees paid** | ≥ **0.004 ETH** (cumulative, across all successful transactions) |
+| **Total gas fees paid** | **>= 0.004 ETH** (cumulative, across successful Ethereum mainnet transactions) |
 | **Cutoff date** | Before **2026-01-01 00:00:00 UTC** |
 
-> **Note:** Only Ethereum L1 mainnet transactions count (not L2s). Only **successful** transactions (not reverts) are included. ~$8–12 at average prices — this filters out dust/spam and captures virtually all real users.
+> **Note:** Only Ethereum L1 mainnet transactions count (not L2s). Only successful transactions are included.
+>
+> **Contract wallets** (Safes, multisigs, EIP-7702 smart accounts without an EOA key you control, etc.) may appear in the list, but **cannot claim** because proving requires knowledge of an ECDSA secp256k1 private key whose Ethereum address matches the Merkle leaf.
 
-> **Contract wallets** (multisigs, Safes, etc.) may appear in the eligibility list but **cannot claim** because they lack a single private key needed for proof generation.
-
-The eligibility list is published on GitHub Releases. You'll download it in Step 1 and check your address(es) in Step 2.
+The eligibility dataset is published on GitHub Releases under tag `v1.0.0-eligibility`. You'll download it in Step 1 and check addresses offline in Step 2.
 
 ---
 
@@ -62,29 +71,29 @@ The eligibility list is published on GitHub Releases. You'll download it in Step
 
 ### 3.1 Hardware & Disk
 
-| Resource | Minimum |
-|----------|---------|
-| **RAM** | ~8 GB free (proof generation peaks ≈5.5 GiB at k=21; the one-time Merkle tree build needs ~4–6 GB) — measured, see [docs/benchmarks.md](./docs/benchmarks.md) |
-| **Disk space** | ~6 GB (2.8 GB eligibility list + KZG SRS cache + proof files) |
-| **Internet** | To download the ~2.8 GB eligibility list (one time) |
+| Resource | Recommended Minimum |
+|----------|---------------------|
+| **RAM** | **~24–32 GB free** for mainnet proving (`k=23` production SRS domain peaks at **~20+ GiB RAM** during keygen/proving; the streaming Merkle build needs ~4–6 GB) |
+| **Disk space** | **~6 GB free** (~2.8 GB eligibility CSV shards + ~1.00 GiB KZG SRS `~/.zkmist/cache/v2_axiom_srs.bin` + proof/cache files) |
+| **Internet** | Needed for the one-time ~2.8 GB eligibility download, ~1.00 GiB KZG SRS download, and submitting the transaction |
+
+> See [docs/benchmarks.md](./docs/benchmarks.md) for why the mainnet verifier requires proving against the `k=23` KZG SRS domain (~20+ GiB RAM) rather than the smaller `k=21` dev SRS (~5.5 GiB).
 
 ### 3.2 Software
 
 | Tool | How to install |
 |------|---------------|
-| **Rust** (stable) | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh` |
-| **Halo2-KZG circuit support (bundled with CLI)** | Install Rust: `curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh` |
-| **Git** | Already installed on most systems. For cloning: `git clone --recursive https://github.com/ph4n70mr1ddl3r/zkmist.git` |
+| **Rust** (stable toolchain) | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
+| **Git** | Pre-installed on most systems (`git clone --recursive https://github.com/ph4n70mr1ddl3r/zkmist.git`) |
+| **Foundry** (optional) | Only needed if you want to run local EVM verification (`zkmist verify`) or manual `cast send` submission |
 
 ### 3.3 Base Chain Setup
 
-To submit your claim on Base, you'll need:
+To submit a claim directly (without a relayer), you need:
 
-- **A Base RPC URL** — public endpoints like `https://mainnet.base.org` work, or use a provider like Alchemy, Infura, QuickNode
-- **~$1 worth of ETH on Base** — to safely cover gas for the claim transaction (~305K gas)
-- **A wallet** — for signing the claim transaction (this can be any wallet; your qualifying address's private key is used only locally for proof generation and never leaves your machine)
-
-> **Gas cost:** A claim costs **304,591 gas** (measured 2026-12-05 on the real deployed verifier — [docs/benchmarks.md](./docs/benchmarks.md)), which is roughly **$0.03–$0.10** at typical Base gas prices. Budget ~$1 of ETH to be safe.
+- **A Base RPC URL** — defaults to `https://mainnet.base.org`, or pass `--rpc-url <URL>` (Alchemy, Infura, QuickNode, self-hosted node, etc.)
+- **A small amount of ETH on Base** — a full `ZKMAirdrop.claim()` call uses **~360,653 execution gas (~404k total tx gas)** (roughly $0.03–$0.20 depending on Base gas fees; holding ~$1 in Base ETH is plenty)
+- **A Base wallet private key to pay gas** — this should be a **fresh** Base wallet, completely separate from your qualifying L1 address
 
 ---
 
@@ -97,31 +106,21 @@ git clone --recursive https://github.com/ph4n70mr1ddl3r/zkmist.git
 cd zkmist
 ```
 
-> The `--recursive` flag is important — it pulls in the Solidity submodules needed for contract dependencies.
-
 ### 4.2 Build the CLI
 
 ```shell
 cargo build --release -p zkmist-cli
 ```
 
-This compiles the `zkmist` binary to `target/release/zkmist`. It may take a few minutes on first build.
+This compiles `./target/release/zkmist` with Halo2-KZG proving support built in (first compile takes a few minutes).
 
-### 4.3 Build the Guest Program
-
-```shell
-cargo build --release -p zkmist-cli
-```
-
-This builds the CLI with Halo2-KZG circuit support.
-
-### 4.4 Verify Installation
+### 4.3 Verify Installation
 
 ```shell
 ./target/release/zkmist --help
 ```
 
-You should see a list of available commands: `fetch`, `check`, `prove`, `submit`, `verify`, `status`.
+You should see the subcommands: `fetch`, `prove`, `submit`, `verify`, `check`, `status`, `bench`, `gen-roundtrip-fixture`.
 
 ---
 
@@ -134,350 +133,198 @@ You should see a list of available commands: `fetch`, `check`, `prove`, `submit`
 ```
 
 **What happens:**
-- Downloads the eligibility list from GitHub Releases (~2.8 GB across 66 files). This is a list of all ~64.1M qualified Ethereum addresses.
-- Verifies the data integrity using SHA-256 checksums and the Merkle root.
-- Builds and caches the Merkle tree locally so you won't need to rebuild it for future proof generations.
+1. Downloads `manifest.json` from GitHub Release `v1.0.0-eligibility` and verifies `manifest.merkleRoot` against the compiled-in `KNOWN_MERKLE_ROOT` (`0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0ba`).
+2. Downloads the sharded eligibility `.csv` files (~2.8 GB total) into `~/.zkmist/eligibility/` and checks every file's SHA-256 hash against the manifest.
+3. Unless `--no-verify` is passed, builds the full depth-26 `halo2-base` Poseidon Merkle tree across all `64,116,228` addresses (~5–10 minutes multicore, ~4–6 GB RAM) to independently verify the Merkle root.
 
-**Time:** 5–15 minutes depending on your internet speed.
-
-**Output location:** `~/.zkmist/eligibility/`
+> To skip the full-tree root recomputation while still verifying the compiled-in manifest root and every shard's SHA-256 digest, pass `--no-verify`:
+> ```shell
+> ./target/release/zkmist fetch --no-verify
+> ```
 
 ---
 
 ### Step 2: Check Your Eligibility
 
-Before spending time generating a proof, verify your address is actually in the list:
+Verify completely offline whether an Ethereum address is included:
 
 ```shell
-./target/release/zkmist check 0xYourEthereumAddress...
+./target/release/zkmist check 0xYourEthereumAddress
 ```
 
-**Example:**
-```shell
-./target/release/zkmist check 0x742d35Cc6634C0532925a3b844Bc9e7595f235Cc
-```
+**Outputs:**
+- `✅ ELIGIBLE (found at index <N>)` — proceed to Step 3.
+- `❌ NOT ELIGIBLE` — the address did not meet `>= 0.004 ETH` cumulative L1 gas before `2026-01-01 00:00:00 UTC`.
 
-**Possible outputs:**
-
-| Output | Meaning |
-|--------|---------|
-| `✓ Eligible` | Your address is in the eligibility list. Proceed to Step 3. |
-| `✗ Not in eligibility list` | Your address did not meet the ≥0.004 ETH fee threshold before the cutoff. |
-| `✗ Eligibility list not downloaded` | Run `zkmist fetch` first. |
-
-> **Privacy note:** The check runs entirely offline against your local copy of the eligibility list. No data is sent anywhere. You can check as many addresses as you want.
+> Mixed-case addresses are checked for valid EIP-55 checksums. The check is 100% local and sends no network requests.
 
 ---
 
 ### Step 3: Generate Your ZK Proof
 
-This is the core step — it produces a cryptographic proof that you own an eligible address **without revealing which address**.
+Generate the Halo2-KZG proof locally:
 
 ```shell
 ./target/release/zkmist prove
 ```
 
-**What you'll be prompted for:**
+Or read the claimant private key from a `chmod 600` file instead of the hidden terminal prompt:
 
-#### 3a. Private Key (hidden input)
-
-Enter the private key of your **eligible** Ethereum address. This input is hidden (no echo) for security.
-
-```
-Enter private key (hidden): ********
-→ Address: 0x742d...35Cc ✓ Eligible
-→ Nullifier: 0x4a7f...e2c1
+```shell
+./target/release/zkmist prove --key-file /path/to/claimant.key
 ```
 
-> **⚠️ CRITICAL:** Your private key never leaves your machine. The ZK proof is generated entirely locally. However, as a security best practice, consider using a hardware wallet to sign a message proving ownership, or transfer any remaining assets from this address before claiming if you're cautious. The ZKMist software is open-source and auditable — review the circuit code at `circuits/src/lib.rs` if you have concerns.
+**What happens step-by-step:**
 
-#### 3b. Recipient Address
+1. **Credentials `[1/4]`** — Enter the 32-byte secp256k1 private key of your **eligible** Ethereum address (hidden terminal prompt if `--key-file` is omitted).
+   > **⚠️ Security advice:** Your private key never leaves your machine, **but** always treat key entry carefully: read [circuits/src/claim_axiom.rs](./circuits/src/claim_axiom.rs) and [cli/src/halo2_prover_axiom.rs](./cli/src/halo2_prover_axiom.rs) before entering high-value keys, or move assets out of that address before claiming. Hardware wallets cannot supply the raw secp256k1 scalar needed inside the ZK circuit.
+2. **Merkle proof `[2/4]`** — If you already generated a Merkle proof for this address before, loads `~/.zkmist/proofs/merkle_proof_<address>.bin`. Otherwise builds the depth-26 Merkle path streaming (~5–10 min on first run, ~4–6 GB RAM), caches it, verifies it locally against the Merkle root, and prints your nullifier.
+3. **Recipient `[3/4]`** — Enter the Base recipient address (mixed-case addresses validate EIP-55 checksum; zero address is rejected).
+   > **⚠️ IRREVOCABLE:** The recipient and nullifier are bound inside the ZK proof. After submission, `10,000 ZKM` mints directly to that recipient and that nullifier can never claim again.
+4. **Proving `[4/4]`** — Downloads and SHA-256-verifies the universal PSE perpetual powers-of-tau SRS (`~/.zkmist/cache/v2_axiom_srs.bin`, `~1.00 GiB`) on first run if not yet cached, performs keygen + SHPLONK proof generation on the `k=23` Plonk domain (`~20+ GiB RAM`), verifies `nullifier_result == nullifier`, and atomically writes the proof file with `0600` permissions.
 
-Enter the Base address where you want to receive your 10,000 ZKM tokens.
+**Output location:** `~/.zkmist/proofs/zkmist_proof_<timestamp>.json`
 
-```
-Recipient address: 0xYourBaseAddress...
-```
-
-> **⚠️ IRREVOCABLE — READ CAREFULLY:**
->
-> - **You cannot change the recipient after the proof is generated.** The recipient is baked into the cryptographic proof.
-> - **You cannot re-claim.** Once your nullifier is used, your eligible address cannot claim again — ever.
-> - **Do NOT use address(0).** The CLI will reject it. Tokens minted to the zero address are irreversibly burned.
-> - **Triple-check the recipient address before confirming.** Copy-paste it and verify the first 4 and last 4 characters.
-
-#### 3c. Proof Generation
-
-After confirming the inputs, the zkVM runs locally:
-
-```
-[1/4] Loading eligibility list...
-       Using cached list: ~/.zkmist/eligibility/
-
-[2/4] Building Merkle tree...
-       Processing 64,116,228 addresses... done (1m 23s)
-       Found your address at index 42,317,891
-       ✓ Root matches on-chain: 0xabc123...
-
-[3/4] Enter credentials:
-       Private key (hidden): ********
-       → Address: 0x742d...35Cc ✓ Eligible
-       → Nullifier: 0x4a7f...e2c1
-       Recipient address: 0xRecip...EntAddress
-
-[4/4] Generating proof...
-       Guest: zkmist-claim-v1 | Cycles: 2,847,331
-       ████████████████████████████████ done (45 min)
-
-       ✓ Proof saved: ./zkmist_proof_YYYY-MM-DD.json
-
-       ⚠️  RECIPIENT IS IRREVOCABLE — triple-check before submitting.
-       10,000 ZKM will be minted to 0xRecip...EntAddress on claim.
-       Run: zkmist submit ./zkmist_proof_YYYY-MM-DD.json
-       Or send to any relayer.
-```
-
-**Time:** first run ~5–10 min for the Merkle tree build (cached afterwards), then ~10–40 seconds for Halo2-KZG proof generation.
-
-**Output:** A proof file saved to your current directory (e.g., `zkmist_proof_2026-05-24.json`).
-
-#### What the proof contains
+#### V2 Proof File Format
 
 ```json
 {
-  "version": 1,
-  "proof": "0x...stark_proof_hex",
-  "journal": "0x...journal_hex",
-  "nullifier": "0x4a7f...e2c1",
-  "recipient": "0xRecip...EntAddress",
+  "version": 2,
+  "proofFormatVersion": 2,
+  "proof": "<1376-byte hex without 0x>",
+  "journal": "",
+  "nullifier": "<32-byte hex without 0x>",
+  "recipient": "<20-byte hex without 0x>",
   "claimAmount": "10000000000000000000000",
-  "contractAddress": "0xAirdrop...Contract",
+  "contractAddress": "0x4c750652C84Ce52215c093Bd693f63DefDbAe14a",
   "chainId": 8453
 }
 ```
 
-The proof is self-contained. Anyone can submit it on your behalf, but **no one can modify the recipient or nullifier** — the proof would become invalid.
+#### Optional: Verify Locally Before Spending Gas
+
+If you have the repository source tree and Foundry (`forge`) installed, you can simulate the exact Base `Halo2Verifier` bytecode locally in `revm`:
+
+```shell
+./target/release/zkmist verify ~/.zkmist/proofs/zkmist_proof_<timestamp>.json
+```
 
 ---
 
 ### Step 4: Submit Your Claim
 
-You have three options for submission. Choose based on your privacy and convenience preferences.
+#### Option A: Direct Submission via CLI
 
-#### Option A: Direct Submission (Simplest)
-
-Submit the proof yourself from your machine:
+Submit using a fresh Base wallet funded with a small amount of Base ETH:
 
 ```shell
-./target/release/zkmist submit ./zkmist_proof_YYYY-MM-DD.json
+./target/release/zkmist submit ~/.zkmist/proofs/zkmist_proof_<timestamp>.json
 ```
 
-**Requirements:**
-- ETH on Base to pay gas (~$0.15)
-- A configured RPC endpoint (set via `ETH_RPC_URL` or `--rpc-url` flag)
+With an explicit RPC endpoint and a `chmod 600` key file for your **Base gas-payer wallet** (avoid `--private-key` on shared machines because CLI arguments appear in shell history and process lists):
 
 ```shell
-# Example with explicit RPC and private key
-export ETH_RPC_URL=https://mainnet.base.org
-./target/release/zkmist submit ./zkmist_proof_YYYY-MM-DD.json --private-key 0xYourBaseWalletKey
-```
-
-> **Privacy implication:** The transaction sender (gas payer) is linked on-chain to the claim. If your Base wallet is linked to your identity, an observer could correlate you to the claim. For stronger privacy, use Option B (relayer) or fund the submitting wallet from an independent source.
-
-#### Option B: Use a Relayer (More Private)
-
-Send your `proof.json` file to any permissionless relayer service. The relayer submits the proof and pays gas on your behalf (possibly charging a small fee).
-
-**What the relayer sees:**
-- The ZK proof
-- The nullifier (opaque hash — cannot be reversed to your address)
-- The recipient address
-
-**What the relayer CANNOT do:**
-- Modify the recipient (proof would break)
-- Steal your tokens (they're minted to the recipient in the proof)
-- Learn your qualifying Ethereum address
-
-**How to find relayers:** Community-operated relayers will be listed on the ZKMist GitHub and community channels. Anyone can build and operate a relayer — it's fully permissionless.
-
-#### Option C: Manual Submission
-
-Submit via any contract interaction tool (BaseScan, cast, ethers, etc.):
-
-```shell
-# Using cast (Foundry)
-cast send 0xAirdropContractAddress \
-  "claim(bytes,bytes,bytes32,address)" \
-  0x...proof_hex \
-  0x...journal_hex \
-  0x...nullifier \
-  0xRecipientAddress \
+./target/release/zkmist submit ~/.zkmist/proofs/zkmist_proof_<timestamp>.json \
   --rpc-url https://mainnet.base.org \
-  --private-key 0xYourBaseWalletKey
+  --key-file /path/to/base-gas-payer.key
+```
+
+Before signing or broadcasting, `zkmist submit` checks:
+- Connected RPC chain ID is `8453`
+- Proof `version == 2`, `proofFormatVersion == 2`, `chainId == 8453`, `contractAddress == 0x4c750652C84Ce52215c093Bd693f63DefDbAe14a`
+- Nullifier is non-zero and `< f_q`, recipient is non-zero, proof byte length is within bounds
+- On-chain pre-flight checks (`isClaimed(nullifier)` is false and `isClaimWindowOpen()` is true)
+- Gas estimation does not revert on-chain
+
+> **Privacy note:** The `tx.sender` (gas payer) is permanently recorded on-chain alongside your recipient and nullifier. Do **not** pay gas from an exchange-KYC wallet or from any wallet linked to your eligible L1 address.
+
+#### Option B: Use a Relayer
+
+You can hand the proof JSON to any permissionless relayer or submit it from an unlinked wallet you control. A relayer can see your `proof`, `nullifier`, and `recipient`, and **cannot** change the recipient, steal your `10,000 ZKM`, or recover your qualifying L1 address.
+
+#### Option C: Manual Submission (`cast`)
+
+`ZKMAirdrop.claim` takes **3 arguments**: `claim(bytes proof, bytes32 nullifier, address recipient)`:
+
+```shell
+cast send 0x4c750652C84Ce52215c093Bd693f63DefDbAe14a \
+  "claim(bytes,bytes32,address)" \
+  "0x$(jq -r .proof ~/.zkmist/proofs/zkmist_proof_<timestamp>.json)" \
+  "0x$(jq -r .nullifier ~/.zkmist/proofs/zkmist_proof_<timestamp>.json)" \
+  "0x$(jq -r .recipient ~/.zkmist/proofs/zkmist_proof_<timestamp>.json)" \
+  --rpc-url https://mainnet.base.org \
+  --private-key 0xYourBaseGasWalletKey
 ```
 
 ---
 
 ### Step 5: Verify Your Tokens
 
-#### 5a. Check the transaction
-
-After submission, you'll receive a transaction hash. Look it up on [basescan.org](https://basescan.org). The `Claimed` event will be emitted:
-
-```
-Event: Claimed(nullifier, amount, recipient, totalClaims)
-```
-
-#### 5b. Check your ZKM balance
-
-Add the ZKM token to your wallet:
-
-| Parameter | Value |
-|-----------|-------|
-| **Contract Address** | (deployed contract address — see GitHub/community) |
-| **Symbol** | ZKM |
-| **Decimals** | 18 |
-
-Your balance should show **10,000 ZKM**.
-
-#### 5c. Check claim window status
-
-```shell
-./target/release/zkmist status
-```
-
-```
-ZKMist (ZKM) on Base
-──────────────────────────────────────
-Contract:       0xAirdrop...Contract
-Claim amount:   10,000 ZKM per claim
-Total claimed:  347,219
-Claims left:    652,781 / 1,000,000
-Total supply:   3,472,190,000 ZKM (34.7% of max)
-Deadline:       2027-01-01 00:00:00 UTC (243 days remaining)
-Status:         ✅ OPEN
-```
+1. Inspect your transaction receipt on [basescan.org](https://basescan.org) — a successful claim emits:
+   `Claimed(bytes32 indexed nullifier, uint256 amount, address indexed recipient, uint256 totalClaims)`
+2. Add the **ZKM** token to your wallet:
+   - **Token Contract:** `0xdd602129a871558d83c2517dc0e891db8f7efe0e`
+   - **Symbol:** `ZKM`
+   - **Decimals:** `18`
+3. Check global airdrop progress anytime:
+   ```shell
+   ./target/release/zkmist status --rpc-url https://mainnet.base.org
+   ```
 
 ---
 
 ## 6. Privacy Best Practices
 
-To maximize your privacy when claiming, follow this checklist:
+| # | Practice | Why |
+|---|----------|-----|
+| **1** | **Use a fresh Base recipient address** | Prevents linking ZKM tokens to any existing on-chain identity |
+| **2** | **Fund gas independently** | Avoid sending Base ETH from your eligible L1 address or KYC'd accounts to your recipient/submitter |
+| **3** | **Use a VPN or Tor when submitting** | Public Base RPCs and relayers can log the submitter's IP address |
+| **4** | **Verify locally (`zkmist verify`)** | Validates the proof against the exact verifier bytecode without hitting an RPC or broadcasting a revert |
+| **5** | **Do not mix timing / metadata** | Wait before moving freshly claimed ZKM or bridging directly back to linked accounts |
+| **6** | **Never share proof JSON publicly before submission** | Proof files contain your nullifier; share only with a relayer you want to submit for you |
+| **7** | **Prefer `--key-file` (mode `0600`) or hidden prompt** | Avoids putting private keys into shell history or `ps` output via `--private-key` |
 
-| # | Step | Why |
-|---|------|-----|
-| **1** | **Use a fresh recipient address** — an address that has never transacted on-chain before | Prevents linking the recipient to any known identity |
-| **2** | **Fund the recipient from an independent source** — not from your qualified address or any address linked to you | Prevents gas-funding correlation between your identity and the recipient |
-| **3** | **Use a relayer** instead of submitting directly | Avoids direct on-chain link between gas payer and recipient |
-| **4** | **Never publish both addresses** — don't mention your qualified and recipient addresses in the same context (social media, forums, ENS) | Prevents off-chain correlation |
-| **5** | **Claim during high-activity periods** — when many others are claiming | Reduces timing-based narrowing of which address is being claimed |
-| **6** | **Wait before moving tokens** — don't immediately transfer ZKM after receiving them | Avoids linking the claim transaction to subsequent token movements |
-| **7** | **Verify the proof locally before submitting** — run `zkmist verify proof.json` | Confirms the proof is valid without revealing anything on-chain |
-
-### Privacy Guarantee
+### What Is Public vs. Private
 
 | Visible on-chain | Remains hidden |
-|-----------------|----------------|
-| ZK proof | Your qualified Ethereum address |
-| Nullifier (opaque Poseidon hash) | Your private key |
-| Recipient address (where tokens go) | Your position in the eligibility tree |
-| Claim amount (10,000 ZKM for everyone) | The link between qualified ↔ recipient |
+|------------------|----------------|
+| Halo2-KZG proof bytes (`1376` bytes) | Your qualifying Ethereum L1 address |
+| Nullifier (Poseidon hash of your private key) | Your private key |
+| Recipient address (`recipient`) | Your Merkle leaf index / path |
+| Gas-payer (`msg.sender`) | Direct link between qualifying L1 address and recipient |
 
 ---
 
 ## 7. Using a Relayer
 
-### What is a relayer?
-
-A relayer is a service that submits your `proof.json` to the ZKMAirdrop contract on Base, paying the gas fee on your behalf. Relayers are permissionless — anyone can operate one.
-
-### How it works
+Because `ZKMAirdrop.claim(proof, nullifier, recipient)` binds `recipient` inside the zero-knowledge proof's public inputs (`[merkleRoot, nullifier, recipient, chain_id]`), **submission is permissionless**:
 
 ```
-You                          Relayer                       Base
- │                              │                             │
- │  Send proof.json ──────────▶ │                             │
- │                              │  claim(proof, ...) ───────▶ │
- │                              │  ← gas paid by relayer     │
- │                              │  ← tokens minted to YOU    │
- │  ← confirmation (optional)   │                             │
+Claimant (local)                  Relayer                      Base Mainnet
+  │                                 │                               │
+  │  Send proof JSON ─────────────▶ │                               │
+  │                                 │  claim(proof, null, recip) ─▶ │
+  │                                 │  (pays Base ETH gas)          │
+  │                                 │  ◀── mints 10,000 ZKM ──────▶ recipient
 ```
 
-### What to look for in a relayer
-
-- **Fee transparency** — clear fee structure (flat fee, percentage, or free)
-- **No custody** — the relayer never holds your tokens; they're minted directly to your recipient address
-- **Proof validation** — good relayers validate your proof locally before submitting (saving gas on invalid proofs)
-- **Reputation** — community-vetted relayers with public track records
-
-### Running your own relayer
-
-If you want to run a relayer for others or yourself:
-
-1. Set up a Base wallet with ETH for gas
-2. Accept proof files from users (API, bot, web form)
-3. Optionally validate proofs locally (`zkmist verify proof.json`)
-4. Submit valid proofs to the contract using your wallet
-5. Optionally charge a service fee (out of band, since tokens go directly to the claimant)
-
-**Relayers cannot:**
-- Modify the recipient address
-- Claim tokens for themselves
-- Learn the qualified Ethereum address
-- Front-run claims (recipient is bound to the proof)
+- A relayer **cannot** alter `recipient`, `nullifier`, or `chain_id` without invalidating the Halo2 proof.
+- Before trusting a third-party relayer, remember the relayer learns your `recipient`, `nullifier`, IP address (if not using Tor/VPN), and submission timestamp.
 
 ---
 
 ## 8. Troubleshooting
 
-### 8.1 Build Issues
-
-| Problem | Solution |
-|---------|----------|
-| `cargo: command not found` | Install Rust: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
-| `halo2 proof failed` | Ensure Rust is installed: https://rustup.rs |
-| Circuit proving error | Check available RAM (~8 GB free recommended; proving peaks ≈5.5 GiB) and disk space for the KZG params cache |
-| `light-poseidon` build errors | Requires `ark-bn254`. Ensure the workspace `Cargo.toml` has the correct features enabled |
-| `foundry: command not found` | Only needed for contract development, not for claiming. Skip if you're just a claimant. |
-
-### 8.2 Fetch Issues
-
-| Problem | Solution |
-|---------|----------|
-| Download fails | Check your internet connection and GitHub availability. Retry `zkmist fetch`. |
-| SHA-256 checksum mismatch | Delete `~/.zkmist/eligibility/` and re-run `zkmist fetch`. The data may have been corrupted during download. |
-| Disk full | You need ~6 GB free (2.8 GB eligibility list + KZG SRS cache). Clear space and retry. |
-| Fetch never completes | Try running with `--timeout 600` or check your firewall settings. |
-
-### 8.3 Proof Generation Issues
-
-| Problem | Solution |
-|---------|----------|
-| "Not in eligibility list" | Your address didn't meet the ≥0.004 ETH cumulative fee threshold before the cutoff. Double-check that you're using an L1 mainnet address (not L2). |
-| Out of memory (OOM) | You need ~8 GB free RAM (proving peaks ≈5.5 GiB at k=21; the streaming tree build adds ~4–6 GB transiently). Close other applications or use a machine with more memory. |
-| Proof generation takes >5 minutes | The proof itself takes ~10–40 s; if the tree wasn't cached yet, the first run also builds it (~5–10 min). Subsequent runs skip the tree build. Ensure you have no CPU throttling. |
-| "Guest program not found" | You need to build it first: `cargo build --release -p zkmist-cli` |
-| "Root mismatch" | The on-chain Merkle root differs from your local root. Your eligibility list may be outdated — re-run `zkmist fetch`. |
-| CLI hangs at "Enter private key" | This is expected — the input is hidden. Type your key and press Enter (you won't see any characters appear). |
-
-### 8.4 Submission Issues
-
-| Problem | Solution |
-|---------|----------|
-| "Claim period ended" | The deadline (2027-01-01) has passed or 1M claims have been reached. Check with `zkmist status`. |
-| "Claim cap reached" | All 1,000,000 claims have been used. No more ZKM will ever be minted. |
-| "Already claimed" | This nullifier (tied to your eligible address) has already been used. You can only claim once per eligible address. |
-| "Nullifier mismatch" | The nullifier in the journal doesn't match what you submitted. Ensure you're submitting the correct proof file. |
-| "Recipient mismatch" | The recipient in the journal doesn't match what you submitted. Do not modify the proof file. |
-| "Root mismatch" (on-chain) | The Merkle root in the proof doesn't match the contract's root. Your local eligibility list may be corrupted or outdated. Re-run `zkmist fetch`. |
-| Transaction reverts with no clear error | Verify your proof locally first: `zkmist verify proof.json` |
-| Gas estimation failed | You may not have enough ETH on Base for gas. Add ~$1 worth of ETH to your submitting wallet. |
-
-### 8.5 General Tips
-
-- **Run `zkmist verify proof.json` before submitting.** This runs the real on-chain `Halo2Verifier` in a local EVM (revm) via `forge test`, so it validates everything cryptographically without spending gas. If verification passes, the on-chain submission should succeed. Requires the source tree + Foundry (unlike `prove`/`submit`).
-- **Keep your proof file safe.** Anyone who has it can submit the claim (though they can't change the recipient). If you accidentally submit it twice, the second attempt will fail with "Already claimed."
-- **Check `zkmist status` regularly.** If claims are approaching 1M, submit sooner rather than later to avoid the cap being reached.
+| Problem | Cause & Fix |
+|---------|-------------|
+| `cargo: command not found` | Install Rust via `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` and reload your shell (`source "$HOME/.cargo/env"`). |
+| Process killed (`SIGKILL` / OOM) during `zkmist prove` | Mainnet `k=23` KZG keygen/proving requires **~20+ GiB free RAM**. Close other heavy applications, add fast swap only as a last resort (slow), or prove on a 32 GB+ RAM machine. |
+| `Merkle root mismatch` during `fetch` or `prove` | Local eligibility data or cached manifest doesn't match `KNOWN_MERKLE_ROOT`. Remove corrupted files in `~/.zkmist/eligibility/` and re-run `./target/release/zkmist fetch`. |
+| First `zkmist prove` takes long or downloads ~1.00 GiB | First run downloads `v2_axiom_srs.bin` (~1.00 GiB, SHA-256 verified) to `~/.zkmist/cache/` and builds + caches `merkle_proof_<addr>.bin` (~5–10 min). Subsequent runs skip the SRS download and reuse cached Merkle proofs. |
+| `Proof verification FAILED` or `Invalid proof` | Run `./target/release/zkmist verify <proof.json>` locally. Confirm you didn't build with `ZKMIST_DEV_SRS=1` or `ZKMIST_ALLOW_CUSTOM_ROOT=1` — mainnet only accepts real `k=23` PSE SRS proofs against the Base mainnet root. |
+| `Gas estimation reverted` in `submit` | Check `zkmist status`, ensure the nullifier has not already been claimed (`Already claimed`), and verify with `zkmist verify`. |
+| `RPC chain ID mismatch` | Your `--rpc-url` is not serving Base mainnet (`8453`). Point `--rpc-url` to a Base mainnet RPC. |
 
 ---
 
@@ -485,98 +332,50 @@ If you want to run a relayer for others or yourself:
 
 ### Q: Can I claim multiple times with different eligible addresses?
 
-**Yes.** Each eligible address you control can claim exactly once, producing 10,000 ZKM per claim. However, each claim requires:
-- A separate private key
-- A separate proof generation run (~10-30 seconds each)
-- A Merkle tree rebuild if you haven't cached it
+**Yes.** Each eligible L1 address you control has a distinct nullifier and can claim `10,000 ZKM` once, subject to the global `1,000,000`-claim cap and the `2027-01-01 00:00:00 UTC` deadline.
 
-The first-come, first-served cap of 1M applies globally — space runs out for everyone at the same time.
+### Q: Why does mainnet proving need ~20+ GiB RAM when benchmarks mention `k=21`?
+
+Circuit columns are shaped for `k=21` (`~1.69M` cells), **but** the deployed immutable Base mainnet `Halo2Verifier.axiom.sol` runs on the `k=23` Plonk domain (`n = 2^23`) matched to the universal `k=23` PSE KZG SRS (`params-k23.bin`). Proving must therefore run without SRS downsizing to satisfy the deployed verifier. See [docs/benchmarks.md](./docs/benchmarks.md) for details.
 
 ### Q: What happens to unclaimed tokens?
 
-**They are never minted.** If only 300,000 people claim, the total supply is 3 billion ZKM — forever. No one can mint the remaining 7 billion. The 10 billion figure is the theoretical maximum; the actual supply is determined entirely by how many people claim.
+**Nothing is ever minted unless claimed.** Total supply equals `10,000 * totalClaims - burned`. If fewer than `1,000,000` claims occur before `2027-01-01 00:00:00 UTC`, unminted tokens remain unminted forever.
 
-### Q: Can I burn my ZKM tokens?
+### Q: Are the smart contracts or circuits audited?
 
-**Yes.** The ZKMToken contract supports standard ERC-20 `burn()` and `burnFrom()` functions. Burning permanently reduces the total supply — burned tokens can never be recovered or re-minted.
+**No.** All smart contracts (`contracts/src/`) and circuits (`circuits/src/`) are open-source and tested via Foundry (`77` default tests + opt-in real-KZG roundtrip suite) and Rust unit/integration tests, but have **not** undergone a formal third-party security audit.
 
-### Q: Is there a team behind ZKMist?
+### Q: What if I lose my proof JSON file?
 
-**No.** ZKMist is fully community-owned. There is no team allocation, no treasury, no investor share, and no pre-mine. Every ZKM token in existence was claimed by community members. The contracts are immutable — no admin keys exist.
-
-### Q: Why Base and not Ethereum mainnet?
-
-Base offers:
-- Significantly lower gas costs (a 305K-gas claim costs cents on Base vs. potentially $10+ on Ethereum L1)
-- Fast block times
-- EVM compatibility
-- Established ecosystem and bridge infrastructure
-
-You can always bridge your ZKM to other chains after claiming.
-
-### Q: What if I lose my proof file?
-
-You can regenerate it. Since proofs are deterministic for the same inputs, running `zkmist prove` again with the same private key and recipient will produce an identical proof. However, you can only **submit** a claim once per eligible address — the nullifier prevents double-claims even with a regenerated proof.
-
-### Q: Can I change my recipient after submitting?
-
-**No.** The recipient is baked into the ZK proof. Once submitted, the 10,000 ZKM are minted to that address and cannot be redirected. If you need a different recipient, you'd need a different eligible address.
-
-### Q: Can I sell or transfer my eligibility to someone else?
-
-**Not directly.** Claiming requires the private key of the eligible address. If you give someone your private key, they could claim on your behalf (and set their own recipient), but this means you've given them full control of that Ethereum address — including any remaining assets.
-
-### Q: Is the claiming process audited?
-
-The entire stack is open-source:
-- **Circuit** (`circuits/src/lib.rs`): Halo2-KZG circuit enforcing key→address, Merkle membership, and nullifier correctness
-- **Smart contracts** (`contracts/src/`): ~75 lines of claim logic
-- **Merkle tree library** (`merkle-tree/`): Shared Poseidon Merkle tree implementation
-- **CLI tool** (`cli/`): User-facing interface
-
-All code is publicly readable on GitHub. The contracts are immutable after deployment. External audits will be conducted before mainnet deployment.
-
-### Q: What if the contracts have a bug?
-
-The contracts are **immutable** — no admin, no owner, no upgrade path. This is an accepted design choice. If a critical bug is found, the community would need to coordinate socially to deploy a new system. Mitigation: extensive testing (53 Solidity tests, 55 circuit tests, cross-implementation test vectors) and external audit before mainnet.
-
-### Q: How do I know the claim window hasn't closed?
-
-Run `zkmist status` anytime to see:
-
-```shell
-./target/release/zkmist status
-```
-
-This shows the current claim count, remaining claim slots, deadlines, and whether the window is open.
+Before submitting, you can simply run `zkmist prove` again (your cached `~/.zkmist/proofs/merkle_proof_<address>.bin` will skip rebuilding the tree). Once submitted on-chain, the nullifier is spent and cannot claim again.
 
 ---
 
-## Quick Reference Card
+## Quick Reference
 
 ```shell
-# 1. Install & build
+# 1. Build
 git clone --recursive https://github.com/ph4n70mr1ddl3r/zkmist.git
 cd zkmist
 cargo build --release -p zkmist-cli
-cargo build --release -p zkmist-cli
 
-# 2. Download eligibility list (~2.8 GB, one time)
+# 2. Fetch eligibility (~2.8 GB)
 ./target/release/zkmist fetch
 
-# 3. Check if eligible
-./target/release/zkmist check 0xYourAddress...
+# 3. Check an address locally
+./target/release/zkmist check 0xYourEthereumAddress
 
-# 4. Generate proof (~1–2 min)
+# 4. Generate proof (~/.zkmist/proofs/zkmist_proof_<timestamp>.json)
 ./target/release/zkmist prove
 
-# 5. Verify locally (optional, recommended; requires source tree + Foundry)
-./target/release/zkmist verify ./zkmist_proof_*.json
+# 5. Optionally verify locally against Base verifier bytecode (requires Foundry)
+./target/release/zkmist verify ~/.zkmist/proofs/zkmist_proof_<timestamp>.json
 
-# 6. Submit (requires ETH on Base for gas)
-./target/release/zkmist submit ./zkmist_proof_*.json
+# 6. Submit to Base mainnet from a fresh gas-payer wallet
+./target/release/zkmist submit ~/.zkmist/proofs/zkmist_proof_<timestamp>.json --key-file /path/to/base-gas.key
 
-# 7. Check status
+# 7. Check live claim progress
 ./target/release/zkmist status
 ```
 
@@ -584,15 +383,8 @@ cargo build --release -p zkmist-cli
 
 ## Resources
 
-| Resource | Link |
-|----------|------|
-| **GitHub** | [github.com/ph4n70mr1ddl3r/zkmist](https://github.com/ph4n70mr1ddl3r/zkmist) |
-| **PRD (full spec)** | `PRD.md` in the repository |
-| **Contributing** | `CONTRIBUTING.md` in the repository |
-| **Base Bridge** | [bridge.base.org](https://bridge.base.org) |
-| **BaseScan** | [basescan.org](https://basescan.org) |
-| **Halo2** | [halo2 (PSE)](https://github.com/privacy-scaling-explorations/halo2) |
-
----
-
-**Good luck, and welcome to the community-owned future. 🚀**
+- **Deployment Record:** [DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)
+- **Security Model & Disclosed Risks:** [SECURITY.md](./SECURITY.md)
+- **Benchmarks & SRS Sizing:** [docs/benchmarks.md](./docs/benchmarks.md), [docs/kzg-srs.md](./docs/kzg-srs.md)
+- **Architecture:** [V2_PLAN.md](./V2_PLAN.md)
+- **Contributing:** [CONTRIBUTING.md](./CONTRIBUTING.md)

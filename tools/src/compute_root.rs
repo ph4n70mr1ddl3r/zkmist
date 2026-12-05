@@ -28,18 +28,44 @@ fn main() {
         std::process::exit(1);
     }
 
-    let path = &args[1];
-    if !Path::new(path).exists() {
+    let mut path_arg: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" => {
+                output_path = Some(args.get(i + 1).cloned().unwrap_or_else(|| {
+                    eprintln!("--output requires a file path");
+                    std::process::exit(1);
+                }));
+                i += 2;
+            }
+            "--help" | "-h" => {
+                eprintln!("Usage: compute-root <addresses_file> [--output <output_file>]");
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => {
+                eprintln!("Unknown option: {other}");
+                std::process::exit(1);
+            }
+            p if path_arg.is_none() => {
+                path_arg = Some(p.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("Unexpected argument: {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let path = path_arg.unwrap_or_else(|| {
+        eprintln!("Usage: compute-root <addresses_file> [--output <output_file>]");
+        std::process::exit(1);
+    });
+    if !Path::new(&path).exists() {
         eprintln!("File not found: {}", path);
         std::process::exit(1);
     }
-
-    // Parse optional --output flag
-    let output_path = if let Some(idx) = args.iter().position(|a| a == "--output") {
-        args.get(idx + 1).cloned()
-    } else {
-        None
-    };
 
     let tree_depth = TREE_DEPTH;
     let num_leaves = 1usize << tree_depth;
@@ -56,35 +82,56 @@ fn main() {
 
     // ── Read addresses ────────────────────────────────────────────────
     eprintln!("[1/2] Reading addresses...");
-    let file = std::fs::File::open(path).expect("Failed to open file");
+    let file = std::fs::File::open(&path).unwrap_or_else(|e| {
+        eprintln!("Failed to open {}: {}", path, e);
+        std::process::exit(1);
+    });
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let est_capacity = ((file_len / 43) as usize).clamp(16, num_leaves);
     let reader = std::io::BufReader::with_capacity(64 * 1024 * 1024, file);
 
-    let mut addresses: Vec<[u8; 20]> = Vec::with_capacity(65_000_000);
-    let mut line_num: u64 = 0;
+    let mut addresses: Vec<[u8; 20]> = Vec::with_capacity(est_capacity);
 
-    for line in std::io::BufRead::lines(reader) {
-        let line = line.expect("Failed to read line");
+    for (raw_idx, line) in std::io::BufRead::lines(reader).enumerate() {
+        let file_line_num = raw_idx + 1;
+        let line = line.unwrap_or_else(|e| {
+            eprintln!("Failed to read line {}: {}", file_line_num, e);
+            std::process::exit(1);
+        });
         let line = line.trim();
         if line.is_empty() || line.starts_with("address") || line.starts_with("qualified") {
             continue;
         }
-        let hex_str = line.strip_prefix("0x").unwrap_or(line);
+        let hex_str = line
+            .strip_prefix("0x")
+            .or_else(|| line.strip_prefix("0X"))
+            .unwrap_or(line);
         if hex_str.len() != 40 {
             eprintln!(
-                "WARNING: Invalid address at line {}: '{}'",
-                line_num + 1,
-                line
+                "ERROR: Invalid address length at line {}: '{}'",
+                file_line_num, line
             );
-            continue;
+            std::process::exit(1);
         }
         let mut addr = [0u8; 20];
-        hex::decode_to_slice(hex_str, &mut addr)
-            .unwrap_or_else(|e| panic!("Invalid hex at line {}: {} ({})", line_num + 1, line, e));
+        if let Err(e) = hex::decode_to_slice(hex_str, &mut addr) {
+            eprintln!(
+                "ERROR: Invalid hex at line {}: '{}' ({})",
+                file_line_num, line, e
+            );
+            std::process::exit(1);
+        }
+        if addresses.len() >= num_leaves {
+            eprintln!(
+                "ERROR: Input exceeds TREE_DEPTH={} capacity ({} leaves) at line {}",
+                tree_depth, num_leaves, file_line_num
+            );
+            std::process::exit(1);
+        }
         addresses.push(addr);
-        line_num += 1;
 
-        if line_num.is_multiple_of(10_000_000) {
-            eprintln!("      Read {}M addresses...", line_num / 1_000_000);
+        if addresses.len().is_multiple_of(10_000_000) {
+            eprintln!("      Read {}M addresses...", addresses.len() / 1_000_000);
         }
     }
 
@@ -99,35 +146,25 @@ fn main() {
         std::process::exit(1);
     }
 
-    // Validate sorting
-    let mut sorting_ok = true;
+    // Validate strict ascending order (no unsorted entries or duplicates).
     for i in 1..addresses.len() {
-        if addresses[i] <= addresses[i - 1] {
-            eprintln!("WARNING: Not sorted at index {}", i);
-            sorting_ok = false;
-            break;
+        if addresses[i] < addresses[i - 1] {
+            eprintln!(
+                "ERROR: Addresses are not sorted at index {} (required for deterministic tree)",
+                i
+            );
+            std::process::exit(1);
         }
-    }
-    if sorting_ok {
-        eprintln!("      ✓ Sorted");
-    }
-
-    // Validate no duplicates
-    let mut dup_count = 0u64;
-    for i in 1..addresses.len() {
         if addresses[i] == addresses[i - 1] {
-            dup_count += 1;
+            eprintln!("ERROR: Duplicate address at index {}", i);
+            std::process::exit(1);
         }
     }
-    if dup_count > 0 {
-        eprintln!("      WARNING: {} duplicates!", dup_count);
-    } else {
-        eprintln!("      ✓ No duplicates");
-    }
+    eprintln!("      ✓ Strictly sorted & unique");
     eprintln!();
 
     // ── Build tree ────────────────────────────────────────────────────
-    eprintln!("[2/2] Building Merkle tree (streaming, ~2 GB RAM)...");
+    eprintln!("[2/2] Building Merkle tree (streaming, ~4-6 GB RAM for 64M)...");
     let start = std::time::Instant::now();
     let (root, _) = build_tree_streaming(&addresses, None);
     let elapsed = start.elapsed();
@@ -174,10 +211,12 @@ fn main() {
     // (`Hasher::hash_leaf`), which is what the axiom circuit verifies. The
     // legacy light-poseidon value (1b074e63…) is a DIFFERENT convention and
     // would never match the circuit.
+    let mut self_check_failed = false;
     if leaf_hex == "229aea1f7386e8e4fd3a84fe9ee12a1d16c480842d143416a34f28551fabae34" {
         eprintln!("  ✓ Leaf hash matches halo2-base PRD test vector");
     } else {
         eprintln!("  ✗ Leaf hash MISMATCH!");
+        self_check_failed = true;
     }
 
     // Verify test vector nullifier against the CIRCUIT's reference, LIVE.
@@ -234,5 +273,9 @@ fn main() {
             "    circuit  (native)      : {}",
             hex::encode(expected_nullifier)
         );
+        self_check_failed = true;
+    }
+    if self_check_failed {
+        std::process::exit(1);
     }
 }
