@@ -6,18 +6,25 @@ why it exists, how a deployer obtains and verifies it, and how each claimant
 downloads and verifies it independently — so that **no one has to trust the
 deployer**.
 
-> **Status:** the mechanism described here is implemented in
-> `cli/src/halo2_prover.rs` (`load_or_download_params`, including the
-> `ensure_params_k` exact-k guard) and `cli/src/download.rs`
-> (`download_and_verify_to_file`). The **trust root is intentionally left as a
-> placeholder** (`KZG_SRS_URL` / `KZG_SRS_SHA256` empty in
-> `cli/src/constants.rs`) until the deployer completes the procedure in
-> [§2](#2-deployer-obtain-verify-and-pin-the-transcript). The readiness checker
-> gates on this (check `[1d/8]`).
+> **Status (2026-12-05): PINNED and PROVENANCE-CONFIRMED.** The mechanism is
+> implemented in `cli/src/halo2_prover_axiom.rs` (`load_srs_axiom`: downloads
+> the pinned file, SHA-256-verifies it against `KZG_SRS_SHA256` on every load,
+> asserts `srs_k >= circuit_k`, caches at `~/.zkmist/cache/v2_axiom_srs.bin`)
+> and `cli/src/download.rs` (`download_and_verify_to_file` — streaming +
+> atomic rename). `KZG_SRS_URL` / `KZG_SRS_SHA256` in `cli/src/constants.rs`
+> are **set** (release `srs-v1`), and the pinned file's provenance is
+> byte-confirmed against the public beaconed ceremony transcript by
+> `tools/src/verify_srs_from_ptau.rs`. The readiness checker gates on this
+> (checks `[1c/8]`, `[1d/8]`) and the on-chain verifier is byte-pinned to the
+> artifact emitted against this SRS (check `[1f/8]`). Historical note: the
+> `v2_params_k23.bin` filename in the verifier banner is the legacy cache name;
+> the SHA-256 pin is the binding commitment, not the cache filename.
 >
-> **k = 23** (not 24): the secp256k1 `point_add_mixed` optimization (2026)
-> halved the witness, so the circuit now needs `2^23 = 8,388,608` rows and the
-> pinned SRS file MUST be at **exactly k=23** — see §1.1.
+> **Sizing:** the pinned SRS is the universal **k=23** ceremony file; it serves
+> the **k=21** axiom claim circuit (`srs_k >= circuit_k` — extra powers are
+> unused). The historical "MUST be exactly k=23" wording referred to the
+> retired PSE-era circuit whose degree was itself 23; the invariant that
+> matters is the `>=` assert in `load_srs_axiom`.
 
 ---
 
@@ -34,7 +41,7 @@ There are three trust models:
 | Model | Secret τ? | Ceremony? | On-chain cost (per claim) |
 |---|---|---|---|
 | **Trustless** (halo2-IPA / STARK) | none | none | high (~1–3M+ gas, no precompile) |
-| **Universal ceremony** (halo2-KZG + public SRS) | yes, destroyed | once, reused | low (~350–400K gas, `ecPairing`) |
+| **Universal ceremony** (halo2-KZG + public SRS) | yes, destroyed | once, reused | low (≈305K gas measured — docs/benchmarks.md, `ecPairing`) |
 | **Self-generated** (`Params::new`) | yes, **1-of-1** | (you alone) | low, but **forgeable by you** |
 
 ZKMist V2 uses halo2-KZG for cheap per-claim verification (the reason V1's

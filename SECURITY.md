@@ -1,17 +1,15 @@
 # Security Policy
 
-> **⚠️ Status (2026-07): parts of this document describe the RETIRED PSE-era
-> hand-rolled `secp256k1.rs` circuit.** That gadget has been replaced by
-> `circuits/src/secp_axiom.rs`, built on **halo2-ecc's audited chips**
-> (`FpChip` / `EccChip::fixed_base_scalar_mult` / `ProperCrtUint`); the
-> production circuit now runs at **k=21** (was k=23). The detailed carry-chain
-> / non-native-field analysis below is preserved as a historical record and
-> does **not** describe the current axiom circuit. For the current security
-> posture and remaining audit scope (pubkey byte-bridge, Keccak chip,
-> Poseidon/Merkle gadgets, three-pillar wiring) see
-> [DEPLOYMENT.md](./DEPLOYMENT.md) Phases 0–1 and
-> [docs/axiom-backend-migration.md](./docs/axiom-backend-migration.md).
-> Bottom line unchanged: **NOT audited, NOT deployable.**
+> **Status (2026-12-05): LIVE on Base mainnet since 2026-07-06 — claims are
+> being accepted. The ZK circuit has NOT been externally audited.** The
+> sections below that discuss the RETIRED PSE-era hand-rolled `secp256k1.rs`
+> circuit are preserved as historical record (marked "Historical"). The
+> production circuit is `circuits/src/secp_axiom.rs` on **halo2-ecc's audited
+> chips** at **k=21**; the remaining unaudited surface is the pubkey
+> byte-bridge, the Keccak chip, the Poseidon/Merkle gadgets, and the
+> three-pillar wiring. Deployment history:
+> [DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md); live state:
+> [STATUS.md](./STATUS.md).
 
 ## Reporting a Vulnerability
 
@@ -66,25 +64,32 @@ We ask that you:
 
 ## Audit Status
 
-> **⚠️ No external audit has been performed yet.**
->
-> The project is in beta. An audit of the circuit (especially secp256k1 non-native field arithmetic) is a prerequisite for mainnet deployment.
+> **⚠️ No external audit has been performed yet — and the contracts are live.**
+> An audit of the custom circuit surface (pubkey byte-bridge, Keccak chip,
+> Poseidon/Merkle gadgets, three-pillar wiring) was a prerequisite in the
+> original runbook; the mainnet deployment (2026-07-06) preceded it as a
+> documented deviation. It remains the only open soundness item — see
+> [STATUS.md](./STATUS.md).
 
 ## Pre-Deployment Checklist
 
+> Kept as the historical gate record for the 2026-07-06 mainnet deployment.
+> For any FUTURE deployment, re-run every step below.
+
 Before mainnet deployment, ALL of the following must be completed:
 
-### Critical (blocks deployment)
-- [x] **Re-run secp256k1 MockProver test** to confirm the carry-chain reductions are sound: **✅ PASS at k=23 (2026-06-29 confirmation run)**. The isolated secp256k1 gadget — including `field_mul` / `field_add_carried` / `field_sub` carry-chain reductions, `check_on_curve`, `constrain_affine`, and limb range checks — verifies a correct honest proof and derives the test-vector address `0xfcad0b19bb29d4674531d6f115237e16afce377c`. Measured: 36s wall, 14.8 GiB peak RSS (release).
-  ```
-  cargo test -p zkmist-circuits test_secp256k1_mock_prover -- --ignored --nocapture
-  ```
-- [x] **Re-run full E2E MockProver test** — **✅ PASS at k=23 (2026-06-29 confirmation run)**. The honest end-to-end proof (real key → secp256k1 → Keccak address → Merkle membership → nullifier → recipient) verifies, and the binding between the three pillars is sound. Measured: 2:49 wall, 19.5 GiB peak RSS (release). Getting here required fixing **three latent Keccak correctness bugs** that MockProver could not catch on its own (gates were satisfiable but the witness was wrong): a corrupted `RC` round-constant table (from index 5), a backwards `rotate_lane` (right instead of left), and a transposing `chi_step` storage order. The test harness was also fixed to build proofs at the full `TREE_DEPTH`. Each bug is now pinned by an instant native test plus a constrained `tiny_keccak` cross-check in the isolated Keccak test.
-  ```
-  cargo test -p zkmist-circuits test_circuit_merkle_nullifier_e2e -- --ignored --nocapture
-  ```
-- [x] **Run the four full-circuit negative tests** (`test_wrong_merkle_root_rejected`, `test_wrong_nullifier_rejected`, `test_zero_recipient_rejected`, `test_recipient_exceeding_uint160_rejected`) — **✅ all PASS at k=23 (2026-06-29 confirmation run)**. Each correctly REJECTS for the intended reason now that the honest E2E path verifies: forged Merkle root, rotated nullifier, zero recipient, and out-of-`uint160` recipient are all rejected. This validates the circuit's soundness properties at the MockProver level. Measured: ~2:11–2:31 wall, ~19.5 GiB peak RSS each (release).
-- [ ] **External security audit** of secp256k1 non-native field arithmetic (including the carry-chain mod-p reduction: `carry_chain_columns` + `reduce_canonical_mod_p`)
+### Critical (blocked deployment in the original runbook)
+- [x] **Circuit soundness suite green** — under the axiom backend this is
+  `cargo test --release -p zkmist-circuits`: honest happy-path, the four
+  negative forgery cases (`test_axiom_claim_rejects_wrong_root` /
+  `_wrong_nullifier` / `_zero_recipient` / `_key_above_n`), production depth-26
+  at k=21, and the real-KZG round-trip — all green. (The PSE-era k=23
+  MockProver confirmations of 2026-06-29 — `test_secp256k1_mock_prover`,
+  `test_circuit_merkle_nullifier_e2e` — were superseded when those hand-rolled
+  gadgets were replaced by the axiom stack.)
+- [ ] **External security audit** of the custom circuit surface (pubkey
+  byte-bridge, Keccak chip, Poseidon/Merkle gadgets, three-pillar wiring) —
+  **STILL OPEN; mainnet deployed without it (documented deviation)**
 - [x] **Generate the on-chain verifier** from the real circuit VK. **✅ Done (axiom backend, k=21):** `Halo2Verifier.axiom.sol` is the snark-verifier-generated verifier with the VK embedded inline (565 non-zero `mstore` constants; no separate `Halo2VerifyingKey.sol`). Emitted by `circuits/tests/claim_evm_roundtrip.rs` under `ZKMIST_EMIT_VERIFIER` + `ZKMIST_USE_PINNED_SRS=1` against the pinned PSE ceremony SRS:
   ```
   ZKMIST_RUN_CLAIM_ROUNDTRIP=1 \
@@ -94,45 +99,45 @@ Before mainnet deployment, ALL of the following must be completed:
   ```
   See [DEPLOYMENT.md](./DEPLOYMENT.md) Phase 3. The readiness checker confirms `AXIOM_CIRCUIT_K=21` and real VK data; the real-KZG → on-chain round-trip (`RUN_REAL_ROUNDTRIP=1 forge test --match-contract RealRoundtrip`) passes.
 - [x] **Verify VK matches the circuit** — the readiness checker confirms prover `AXIOM_CIRCUIT_K=21` and real VK data; the on-chain round-trip is the end-to-end k/VK consistency gate.
-- [ ] **Testnet deployment** on Base Sepolia with full E2E claim flow:
-  ```
-  ./scripts/testnet-deploy.sh
-  ```
-- [ ] **Run full E2E test suite**:
-  ```
-  ./scripts/e2e-test.sh
-  ```
+- [x] **Testnet deployment** — **SKIPPED (documented deviation):** mainnet was deployed first, on 2026-07-06, without a Base Sepolia rehearsal. See [DEPLOYMENT.md](./DEPLOYMENT.md) Phase 5 and [STATUS.md](./STATUS.md).
+- [x] **Real claims on mainnet** — the live contract has accepted real claims (the strongest available E2E: real prover, real gas, immutable verifier). `scripts/e2e-test.sh` remains available for local regression testing.
 
 ### High Priority
-- [x] **Regenerate gas snapshot**: `cd contracts && forge snapshot` ✅ (72 tests, snapshot committed)
+- [x] **Regenerate gas snapshot**: `cd contracts && forge snapshot` (71 tests; snapshot committed)
 - [x] **Add mint validation** to ZKMToken: reject zero address and zero amount ✅
 - [x] **Add deadline rejection test**: verify claims rejected after 2027-01-01 ✅
 - [x] **Add deployer balance check**: deploy script verifies sufficient ETH ✅
 - [x] **Add verifier rejection test**: integration test confirms placeholder verifier rejected ✅
-- [ ] **Update `AIRDROP_CONTRACT`** in `cli/src/constants.rs` after deployment
-- [ ] **Generate real proof + verify on testnet** end-to-end
-- [ ] **Proof size validation**: confirm proof fits in `[4000, 8000]` byte range
-  - The expected proof length is ~5888 bytes (determined by Halo2 circuit structure)
-  - The `zkmist bench` subcommand reports proof size as part of its output
-- [ ] **Run pre-deployment readiness checker**: `cargo run -p zkmist-tools --bin readiness`
-- [ ] **Set up on-chain monitor**: `cargo run -p zkmist-tools --bin monitor -- <airdrop_address>`
+- [x] **Update `AIRDROP_CONTRACT`** in `cli/src/constants.rs` after deployment ✅ (`5e1818f`)
+- [x] **Generate real proof + verify on mainnet end-to-end** ✅ (live claims since 2026-07-06)
+- [x] **Proof size validation**: ✅ measured **1376 bytes** (SHPLONK, k=21) against the
+  client bounds `[500, 4000]` (`PROOF_LENGTH_MIN`/`MAX`) and expected
+  `PROOF_LENGTH_EXPECTED = 1376` in `cli/src/constants.rs`. (The pre-axiom
+  "~5888 bytes / [4000, 8000]" estimate was stale and would have rejected every
+  valid proof; the bounds were corrected with the axiom migration.)
+- [x] **Run the readiness checker**: `cargo run -p zkmist-tools --bin readiness` —
+  the verifier byte-pin `[1f/8]` and constants checks are green. (Housekeeping
+  gates — clippy/fmt — are tracked separately from soundness.)
+- [ ] **Set up on-chain monitor** (Phase 7 — open): `cargo run -p zkmist-tools --bin monitor -- <airdrop_address>`
 
 ### Recommended
-- [ ] Integration test: generate real Halo2 proof → submit to Anvil/local chain
+- [x] Integration test: generate real Halo2 proof → submit to a chain — ✅ superseded by real mainnet claims + the opt-in Forge round-trip (`RUN_REAL_ROUNDTRIP=1`)
 - [x] Fuzz test the circuit with random private keys (not just test vector) ✅ Added diverse test vectors (7 keys including edge cases)
-- [ ] Benchmark proving time on reference hardware (target: <60 seconds)
-  - Run: `zkmist bench`
-  - Or run full E2E test: `./scripts/e2e-test.sh`
-- [ ] Set up monitoring/alerting for the deployed contracts
-  - Run: `cargo run -p zkmist-tools --bin monitor -- <address> --rpc https://mainnet.base.org`
-- [ ] Consider replacing hand-rolled secp256k1 with audited library
-  - `scroll-tech/halo2-secp256k1`
-  - `privacy-scaling-explorations/halo2wrong`
-- Consider replacing hand-rolled Keccak gadget with a verified implementation
-  - `privacy-scaling-explorations/halo2wrong` (Keccak256 chip)
-  - `scroll-tech/zkevm-circuits` (Keccak circuit)
+- [x] Benchmark proving time + memory on reference hardware ✅ measured 2026-12-05 — [docs/benchmarks.md](./docs/benchmarks.md) (34 s full round-trip, 5.5 GiB peak, 16-core desktop)
+- [ ] Set up monitoring/alerting for the deployed contracts (Phase 7 — open)
+  - Run: `cargo run -p zkmist-tools --features monitoring --bin monitor -- <address> --rpc https://mainnet.base.org`
+- [x] Replace the hand-rolled secp256k1 with an audited library ✅ done via the axiom migration (`halo2-ecc` chips in `secp_axiom.rs`); the remaining custom glue is the external-audit scope above
+- [x] Replace the hand-rolled Poseidon with a vetted implementation ✅ done (`halo2-base` Poseidon; permutation params cross-checked against `light-poseidon` in `tests/poseidon_axiom.rs`)
+- [ ] External review of the hand-ported Keccak gadget (`keccak_axiom.rs`) — in audit scope
 
 ## Soundness Hardening (Applied)
+
+> **HISTORICAL — PSE era.** This section describes the retired hand-rolled
+> `secp256k1.rs` gadget that was replaced by `secp_axiom.rs` on halo2-ecc's
+> audited chips (see `docs/axiom-backend-migration.md`). It is preserved
+> because the findings motivated the migration; it does **not** describe the
+> current circuit. Current remaining audit scope: the pubkey byte-bridge, the
+> Keccak chip, the Poseidon/Merkle gadgets, and the three-pillar wiring.
 
 The following hardening measures have been applied to the secp256k1 non-native
 field arithmetic gadget:
@@ -177,7 +182,11 @@ field arithmetic gadget:
    confirmation run (the `#[ignore]d` tests) is the remaining pre-deployment
    gate — see the checklist and the code comment in `secp256k1.rs`.
 
-## Known Issues (Blocking Mainnet)
+## Known Issues (Blocking Mainnet) — HISTORICAL, all resolved
+
+> **HISTORICAL — PSE era.** Every issue in this section was resolved by the
+> axiom backend migration (audited `halo2-ecc`/`halo2-base` chips at k=21).
+> The currently-open item is the external audit — see [STATUS.md](./STATUS.md).
 
 **`field_mul` / `field_add_carried` / `field_sub` reductions — IMPLEMENTED via sound carry chains (2026 rewrite); ✅ MockProver-CONFIRMED at k=23 (2026-06-29 run).** The wide→narrow reduction in `field_mul`, the raw→reduced step in `field_add_carried`, and `neg_b` in `field_sub` use explicit range-checked integer carry chains plus a witnessed quotient `q` with `result + q·p = V` and a canonicalization proof `result < p` (see `carry_chain_columns` / `reduce_canonical_mod_p` / the rewritten `field_sub` in `secp256k1.rs`). The `configure()` digest matches `EXPECTED_CS_DIGEST` (`f8f4b46128dd613f`), so the gate/column structure is sound.
 
@@ -282,14 +291,18 @@ For 1,000,000 claims (worst case), the probability of at least one nullifier
 collision follows the birthday bound:
 
 ```
-p(collision) ≈ 1 - e^(-n² / 2q)
-           = 1 - e^(-(10⁶)² / (2 × 2²⁵⁴))
-           ≈ 10⁶² / 2²⁵⁵
-           ≈ 10⁻⁷²  (negligible)
+p(collision) ≈ n² / (2q)
+             = (10⁶)² / (2 × 2.89 × 10⁷⁶)      # q ≈ 2²⁵⁴ ≈ 2.89 × 10⁷⁶
+             = 10¹² / 5.78 × 10⁷⁶
+             ≈ 1.7 × 10⁻⁶⁵  (negligible)
 ```
 
-For context, winning the Powerball jackpot (~1 in 292 million) is ~10⁶⁰ times
-more likely than a nullifier collision.
+(An earlier revision of this section wrote "10⁶²/2²⁵⁵ ≈ 10⁻⁷²" — that
+arithmetic was wrong; the correct bound is ≈ 1.7 × 10⁻⁶⁵ as derived above.
+The conclusion is unchanged.)
+
+For context, winning the Powerball jackpot (~1 in 292 million, ≈ 3.4 × 10⁻⁹)
+is roughly **10⁵⁶ times more likely** than a single nullifier collision.
 
 The empirical 50,000-key uniqueness test provides additional confidence,
 though the theoretical bound alone is overwhelmingly sufficient.
@@ -323,4 +336,4 @@ done
 - **BaseScan alerts**: Set up email/webhook for all transactions to the airdrop contract
 - **Tenderly** or **OpenZeppelin Defender**: Transaction monitoring + anomaly detection
 - **Dune dashboard**: Track cumulative claims, supply, and burn rate over time
-- **GitHub Actions scheduled job**: Run a lightweight health-check daily (see `ci.yml` schedule)
+- **GitHub Actions scheduled job**: Run a lightweight health-check weekly (see `ci.yml` schedule — Sunday 03:00 UTC)

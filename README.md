@@ -4,7 +4,7 @@
 
 [![Chain](https://img.shields.io/badge/chain-Base-0052FF)](https://base.org)
 
-> **⚠️ Pre-alpha — NOT audited, NOT deployable.** The axiom Halo2-KZG circuits are implemented and the soundness-critical **wiring between the secp256k1 scalar, the Keccak-derived address, and the nullifier is constrained** (leaf↔address, nullifier↔scalar, pubkey↔Keccak-input). The full circuit verifies at production **k=21** (honest happy-path + four negative cases reject; the real-KZG prover and revm-EVM round-trips pass), but the circuit has **not been externally audited** and the committed-verifier on-chain round-trip (`contracts/test/ZKM.realroundtrip.t.sol`) is an **opt-in** gate (`RUN_REAL_ROUNDTRIP=1`) with an intentionally-uncommitted fixture — so the end-to-end "real proof mints on-chain" property is not yet locked into CI. The KZG SRS is pinned and its provenance is byte-confirmed against the public ceremony transcript (`tools/src/verify_srs_from_ptau.rs`); the on-chain verifier is the real axiom one. The secp256k1 scalar multiplication runs on **halo2-ecc's audited chips**, but the custom pubkey byte-bridge / Keccak / Poseidon-Merkle gadgets and the three-pillar wiring still need an independent audit. Do not deploy to mainnet. See [SECURITY.md](./SECURITY.md), [DEPLOYMENT.md](./DEPLOYMENT.md), and [V2_PLAN.md](./V2_PLAN.md) for architecture.
+> **⚠️ LIVE on Base mainnet (since 2026-07-06) — the ZK circuit is NOT externally audited.** The contracts ([DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)) are immutable and accepting claims (10,000 ZKM each, until 2027-01-01). The axiom Halo2-KZG circuit verifies at production **k=21** (honest happy-path + four negative forgery cases reject; the real-KZG prover and the on-chain verifier round-trips pass), and the soundness-critical **wiring between the secp256k1 scalar, the Keccak-derived address, and the nullifier is constrained** (leaf↔address, nullifier↔scalar, pubkey↔Keccak-input). However, the custom pubkey byte-bridge / Keccak / Poseidon-Merkle gadgets and the three-pillar wiring **have not been independently audited** — treat claims accordingly. The committed-verifier on-chain round-trip (`contracts/test/ZKM.realroundtrip.t.sol`) is an opt-in gate (`RUN_REAL_ROUNDTRIP=1`) with an intentionally-uncommitted fixture, so the end-to-end "real proof mints on-chain" property is not yet locked into CI. The KZG SRS is pinned and its provenance is byte-confirmed against the public ceremony transcript (`tools/src/verify_srs_from_ptau.rs`); the on-chain verifier is the real axiom one, byte-pinned by the readiness checker. The secp256k1 scalar multiplication runs on **halo2-ecc's audited chips**. See [STATUS.md](./STATUS.md) for live state, [SECURITY.md](./SECURITY.md), [DEPLOYMENT.md](./DEPLOYMENT.md), and [V2_PLAN.md](./V2_PLAN.md) for architecture.
 >
 > Note: a high test count is **not** a soundness signal — Halo2's `MockProver` only verifies gates that exist; it cannot detect a *missing* constraint.
 
@@ -22,7 +22,7 @@ ZKMist is an airdrop token where 100% of supply goes to claimants — no team al
        ▼
   Local CLI
   $ zkmist fetch                        # download eligibility list (GitHub Releases)
-  $ zkmist prove                        # generate Halo2-KZG ZK proof locally (~10-30 sec)
+  $ zkmist prove                        # generate Halo2-KZG ZK proof locally (~10-40 sec)
        │
   ┌────┴────────────┐
   ▼                  ▼
@@ -84,8 +84,8 @@ A relayer or observer cannot link the qualified address to the receiving address
 ### Prerequisites
 
 - **Rust** (stable) — [rustup.rs](https://rustup.rs)
-- **~32 GiB RAM** for proof generation. The real KZG path (`keygen_vk` + `create_proof`) peaks ≳26–28 GiB at k=23 — empirically measured 2026-07-03 (`keygen_vk` alone exceeded 24 GiB *before* `create_proof` began). This is substantially more than the ~19.5 GiB `MockProver` peak (which skips the KZG commitment matrices), so a 32 GiB machine is the practical floor; a 26 GiB WSL2 VM is OOM-killed during `keygen_vk`. See [SECURITY.md](./SECURITY.md) for the benchmarks.
-- **~3 GB disk** for eligibility list
+- **~8 GB free RAM** for proof generation. The axiom k=21 real-KZG path peaks ≈**5.5 GiB** (measured 2026-12-05 — see [docs/benchmarks.md](./docs/benchmarks.md)); the first `prove`/`fetch` also builds the 2^26 Poseidon tree (~5–10 min, ~4–6 GB RAM). The historical "~32 GiB required" figure referred to the retired PSE k=23 circuit and no longer applies.
+- **~6 GB disk** (2.8 GB eligibility list + KZG SRS cache + working space)
 
 ### Build
 
@@ -135,40 +135,47 @@ transaction broadcast. Requires the source tree + Foundry (unlike `prove`/
 
 ```
 zkmist/
-├── circuits/          # Halo2-KZG circuit definitions
+├── circuits/          # Halo2-KZG circuit definitions (axiom stack)
 │   └── src/
-│       ├── lib.rs     # Top-level ZKMistClaim circuit
-│       ├── secp256k1.rs
-│       ├── keccak.rs
-│       ├── poseidon.rs
-│       ├── merkle.rs
-│       ├── nullifier.rs
-│       └── gadgets/   # Shared low-level gadgets
+│       ├── lib.rs            # Module map
+│       ├── claim_axiom.rs    # Top-level claim circuit (three-pillar wiring)
+│       ├── secp_axiom.rs     # secp256k1 pubkey gadget (halo2-ecc) + K<n proof
+│       ├── keccak_axiom.rs   # Constrained Keccak-256 chip
+│       ├── poseidon_axiom.rs # Poseidon sponge (halo2-base convention)
+│       ├── merkle_axiom.rs   # 26-level Merkle path verification
+│       └── nullifier_axiom.rs# poseidon(key, domain) nullifier
 ├── cli/               # User-facing CLI tool (Rust)
 │   └── src/
-│       ├── main.rs    # fetch, prove, submit, verify, check, status, bench
-│       ├── halo2_prover.rs
+│       ├── main.rs               # fetch, prove, submit, verify, check, status,
+│       │                         # bench, gen-roundtrip-fixture
+│       ├── halo2_prover_axiom.rs # Real-KZG SHPLONK prover (pinned SRS)
+│       ├── constants.rs          # Pinned addresses / roots / SRS hash
 │       └── commands.rs
 ├── merkle-tree/       # Poseidon Merkle tree library (shared)
-│   └── src/lib.rs
+│   └── src/
+│       ├── lib.rs        # Legacy (light-poseidon) API
+│       └── halo2base.rs  # Production: halo2-base sponge convention
 ├── tools/             # Dev utilities
 │   └── src/
-│       ├── compute_root.rs    # Compute Merkle root from CSV
-│       ├── gen_verifier.rs     # Generate Halo2Verifier.sol + VK blob
-│       ├── monitor.rs          # On-chain monitoring tool
-│       └── readiness.rs        # Pre-deployment readiness checker
+│       ├── compute_root.rs          # Compute Merkle root from CSV
+│       ├── readiness.rs             # Pre/post-deployment readiness checker
+│       ├── monitor.rs               # On-chain monitoring tool (feature "monitoring")
+│       └── verify_srs_from_ptau.rs  # SRS provenance vs ceremony transcript
 ├── contracts/         # Solidity (Foundry)
 │   ├── src/
-│   │   ├── ZKMToken.sol       # ERC-20, mintable by airdrop, burnable
-│   │   ├── ZKMAirdrop.sol     # Immutable claim contract
-│   │   └── Halo2Verifier.sol  # Auto-generated KZG verifier
+│   │   ├── ZKMToken.sol            # ERC-20, mintable by airdrop, burnable
+│   │   ├── ZKMAirdrop.sol          # Immutable claim contract
+│   │   └── Halo2Verifier.axiom.sol # Auto-generated KZG verifier (byte-pinned)
 │   ├── test/          # Unit + e2e + fuzz + integration tests
 │   └── script/
 │       └── Deploy.s.sol
 ├── scripts/           # Deployment and testing scripts
+│   ├── mainnet-deploy.sh     # Base mainnet deployment (gated)
 │   ├── testnet-deploy.sh     # Base Sepolia deployment
 │   └── e2e-test.sh           # Full local E2E test suite
-└── V2_PLAN.md         # Architecture document
+├── STATUS.md              # Live status (deployed addresses, open items)
+├── DEPLOYMENT_RECORD.md   # Canonical on-chain deployment record
+└── V2_PLAN.md             # Architecture document (historical)
 ```
 
 ---
@@ -183,14 +190,19 @@ zkmist/
 
 ### Gas
 
+Measured 2026-12-05 on the real deployed verifier — canonical numbers live in
+[docs/benchmarks.md](./docs/benchmarks.md):
+
 | Operation | Gas | Cost (Base) |
 |-----------|-----|-------------|
-| **Claim** | **~600K** | **~$0.15-0.20** |
-| **Full Deploy (3 contracts)** | **~2.1M** | **~$0.50** |
+| **Claim** | **304,591** | ~cents (e.g. ≈$0.09 at 0.1 gwei, $3k/ETH) |
+| **Full Deploy (3 contracts)** | **4,542,049** | (verifier 2.29M + token 1.14M + airdrop 1.10M) |
 
 > **Note:** axiom Halo2-KZG (SHPLONK) proofs are ~1.4 KB (1376 bytes). The
 > verifier performs full BN254 pairing verification via the `ecPairing`
 > precompile (address `0x08`); the pairing check dominates claim gas.
+> (The older ~600K-claim / ~2.1M-deploy figures were pre-axiom estimates and
+> are retired.)
 
 ### Test
 
@@ -260,8 +272,11 @@ cargo test -p zkmist-merkle-tree
 cargo test -p zkmist-circuits
 cargo test -p zkmist-cli --bin zkmist
 
-# Slow circuit tests (E2E MockProver, ~15-30 min each)
-cargo test -p zkmist-circuits -- --ignored --nocapture
+# Heavy circuit tests (production depth-26 + real-KZG round-trip run as part
+# of the default suite in release mode; the on-chain EVM round-trip is
+# env-gated:
+ZKMIST_RUN_CLAIM_ROUNDTRIP=1 cargo test --release -p zkmist-circuits \
+    --test claim_evm_roundtrip -- --nocapture
 
 # Solidity tests
 cd contracts && forge test -vvv
@@ -378,97 +393,58 @@ No special permissions or contract setup is required.
 
 ## Status
 
-> **⚠️ Pre-alpha — not audited, not yet deployed.**
->
-> **Soundness status — do NOT rely on this for value yet:**
-> - The circuit now **constrains the binding** between its three pillars: the
->   secp256k1 scalar `k`, the Keccak-derived address (`keccak(k·G)`), and the
->   emitted nullifier (`poseidon(k, domain)`). Specifically: the Merkle leaf is
->   constrained equal to the Keccak address bits; the nullifier key is
->   constrained equal to the accumulated scalar bits; and the Keccak input is
->   constrained equal to the scalar-mul output coordinates. (An earlier revision
->   left these as free advice cells — a catastrophic soundness break — and is now
->   fixed.)
-> - **secp256k1 non-native field arithmetic: ✅ MockProver-CONFIRMED at
->   k=23 (2026-06-29 run).** The isolated secp256k1 gadget — `field_mul` /
->   `field_add_carried` / `field_sub` carry-chain reductions, `check_on_curve`,
->   `constrain_affine` (k·G == pubkey), and limb range checks — implements the
->   audited-library strategy (`carry_chain_columns` +
->   `reduce_canonical_mod_p`) and **passes MockProver at k=23** (36s, 14.8 GiB
->   RSS), deriving the test-vector address `0xfcad0b19bb29d4674531d6f115237e16afce377c`.
->   Still required before mainnet: external audit and the real-KZG round-trip
->   (MockProver confirms constraints, not the commitment/transcript path). See
->   [SECURITY.md](./SECURITY.md) and [DEPLOYMENT.md](./DEPLOYMENT.md).
-> - **Full E2E circuit: ✅ PASSES at k=23 (2026-06-29 run).** The honest
->   end-to-end proof — real key → secp256k1 → Keccak address → Merkle membership
->   → nullifier → recipient — verifies (2:49, 19.5 GiB RSS), and the binding
->   between the three pillars is sound as constraints. Getting the honest path
->   *possible* required fixing three latent Keccak correctness bugs that
->   MockProver could not catch on its own (gates were satisfiable but the
->   witness was wrong): a corrupted `RC` round-constant table, a backwards
->   `rotate_lane`, and a transposing `chi_step`. Each is now pinned by an
->   instant native test plus a constrained `tiny_keccak` cross-check. See
->   [SECURITY.md](./SECURITY.md) and [DEPLOYMENT.md](./DEPLOYMENT.md).
-> - The secp256k1 gadget uses **hand-rolled non-native field arithmetic** that
->   has **not been externally audited**. An independent audit of both the
->   arithmetic and the circuit wiring is required before mainnet.
->
-> **Defense-in-depth mechanisms in place (NOT a substitute for audit):**
-> - `field_mul` / `field_add_carried` / `field_sub` sound integer carry chains (`carry_chain_columns`) + witnessed-quotient mod-p reduction (`reduce_canonical_mod_p`)
-> - `field_add_carried` carry-propagated limb addition
-> - `check_on_curve` (y² = x³ + 7) and `constrain_affine` terminal checks
-> - Intermediate + terminal limb range checks; MSB-corrected scalar mul
-> - Real (non-vacuous) recipient non-zero (`s_nonzero` gate) and uint160 range
->   constraints
->
-> **A test count is not a security signal.** `MockProver` verifies only the
-> gates that exist; it cannot detect a missing constraint. The negative tests
-> cover the constraints that are present.
->
-> **Known issues (blocking mainnet):**
-> - Production circuit `k` is **23** (8.4M rows). The soundness rewrite raised
->   it to 24, but the secp256k1 `point_add_mixed` optimization halved the witness
->   and brought it back to k=23. E2E MockProver at k=23 ≈ 2 min (release),
->   ~15 GiB RSS.
->
-> **✅ MockProver-confirmed at k=23 (2026-06-29 run):**
-> - **Full E2E MockProver** (`test_circuit_merkle_nullifier_e2e`) — PASS (2:49, 19.5 GiB)
-> - **Four full-circuit negative tests** (wrong root / wrong nullifier /
->   zero recipient / >uint160 recipient all correctly rejected) — all PASS
->   (~2:11–2:31 each, 19.5 GiB)
-> - secp256k1 non-native reductions via `test_secp256k1_mock_prover` — PASS
->   (36s, 14.8 GiB), derives test-vector address
-> - Keccak chip via `test_keccak_mock_prover_full` at k=22 (constrained
->   `tiny_keccak` cross-check on 160 address bits) — PASS (1:25, 3.7 GiB)
->
-> **Also validated by the fast/native test suite (155 tests, green):**
-> - `cond_swap` Merkle gadget soundness (`s_mul`/`s_add` product gates) ✅
-> - `field_add_carried` Phase 1 carry chain ✅
-> - `EXPECTED_CS_DIGEST` pinned to `f8f4b46128dd613f` ✅
-> - Keccak `keccak_f` / `rotate_lane` / `chi_step` native cross-checks vs `tiny_keccak` ✅
->
-> **What MockProver does NOT cover (still required before mainnet):**
-> - External security audit of the secp256k1 / Keccak / Poseidon gadgets
-> - The real KZG commitment/transcript path (needs pinned SRS + Solidity verifier round-trip)
-> - Testnet deployment on Base Sepolia
->
-> **Tooling:**
-> - `zkmist bench` — proving timing benchmark with proof size validation
-> - `monitor` — on-chain monitoring with anomaly detection (surge, supply mismatch)
-> - `readiness` — pre-deployment readiness checker (automated checks)
-> - the on-chain verifier is regenerated by `circuits/tests/claim_evm_roundtrip.rs` under `ZKMIST_EMIT_VERIFIER` (see DEPLOYMENT.md Phase 3)
-> - `scripts/testnet-deploy.sh` — one-command testnet deployment with automatic contract verification
-> - `scripts/e2e-test.sh` — full local E2E test suite
->
-> **Remaining blockers before deployment:**
-> - ✅ `Halo2Verifier.axiom.sol` is the snark-verifier-generated axiom verifier at **k=21** (VK embedded inline — no separate verifying-key contract), emitted against the pinned PSE ceremony SRS; the readiness checker confirms `AXIOM_CIRCUIT_K=21` and real VK data. ✅ The real-KZG → on-chain round-trip PASSES (`RUN_REAL_ROUNDTRIP=1 forge test --match-contract RealRoundtrip`): happy-path claim mints, double-claim reverts, and a tampered proof reverts. ✅ SRS transcript provenance is confirmed (`tools/src/verify_srs_from_ptau.rs`). **Remaining:** external audit (DEPLOYMENT.md Phase 1) and a Base Sepolia deployment (Phase 5).
-> - **External security review** of circuit (especially secp256k1 and Keccak gadgets)
-> - Testnet deployment on Base Sepolia
->
-> See [SECURITY.md](./SECURITY.md) for the full pre-deployment checklist and
-> [DEPLOYMENT.md](./DEPLOYMENT.md) for the ordered, step-by-step runbook.
+> **⚠️ LIVE on Base mainnet — claims open, circuit NOT externally audited.**
+> Current state, addresses, and open items: [STATUS.md](./STATUS.md).
+> Deployment history: [DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md).
+> Measured numbers: [docs/benchmarks.md](./docs/benchmarks.md).
 
----
+**What is true today (2026-12-05):**
+
+- The three contracts are deployed and immutable on Base mainnet
+  (`0x4c750652…Ae14a` airdrop / `0xdd602129…fe0e` token / `0x748a4524…786c`
+  verifier) and have accepted real claims. No admin keys exist; nothing can be
+  paused, upgraded, or clawed back.
+- The production axiom claim circuit verifies at **k=21**: honest happy-path +
+  four negative forgery cases reject at production depth; the real-KZG prover
+  round-trips through the exact on-chain verifier (revm) at
+  **304,591 gas per claim** (see [docs/benchmarks.md](./docs/benchmarks.md)).
+- The KZG SRS trust root is the public PSE perpetual-powers-of-tau ceremony
+  file (k=23), pinned by SHA-256 in `cli/src/constants.rs` and byte-confirmed
+  against the beaconed ceremony transcript by `tools/src/verify_srs_from_ptau.rs`.
+  The on-chain verifier artifact is byte-pinned by the readiness checker.
+- Eligibility list release `v1.0.0-eligibility` (64,116,228 addresses, 2.76 GB)
+  is live on GitHub Releases; the CLI verifies per-file SHA-256 and the pinned
+  Merkle root on every `fetch`.
+
+**What is still open:**
+
+- **External audit** of the custom circuit surface — the pubkey byte-bridge
+  (`secp_axiom.rs::field_point_to_le_bytes`), the Keccak chip
+  (`keccak_axiom.rs`), the Poseidon/Merkle gadgets, and the three-pillar wiring
+  (`claim_axiom.rs`). This is DEPLOYMENT.md Phase 1 and remains the only
+  soundness blocker. The secp256k1 scalar multiplication itself runs on
+  halo2-ecc's audited chips.
+- Locking the real-proof → on-chain round-trip into CI: the Forge test
+  (`ZKM.realroundtrip.t.sol`) is a hard gate but opt-in (`RUN_REAL_ROUNDTRIP=1`)
+  because its fixture is a gitignored build artifact. Generate + run it before
+  any trust-critical change:
+  ```shell
+  cargo run --release -p zkmist-cli -- gen-roundtrip-fixture
+  RUN_REAL_ROUNDTRIP=1 forge test --match-contract RealRoundtrip -vvv
+  ```
+- Post-deployment monitoring (DEPLOYMENT.md Phase 7):
+  ```shell
+  cargo run --release -p zkmist-tools --features monitoring --bin monitor -- \
+      0x4c750652C84Ce52215c093Bd693f63DefDbAe14a --rpc https://mainnet.base.org --interval 60
+  ```
+
+**A test count is not a security signal.** Halo2's `MockProver` only verifies
+gates that exist; it cannot detect a *missing* constraint. The negative tests
+cover the constraints that are present — the audit covers the ones that should
+be. The current gate suite: `cargo test --release -p zkmist-circuits` (happy
+path + 4 negatives + depth-26 + real-KZG, green), `forge test` (71 tests,
+green), and `cargo run -p zkmist-tools --bin readiness`.
+
 
 ## Tech Stack
 

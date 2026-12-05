@@ -1,5 +1,11 @@
 # GLV acceleration for the secp256k1 gadget — design sketch
 
+> **HISTORICAL (PSE era).** This sketch targeted the retired hand-rolled PSE
+> `secp256k1.rs` circuit; that circuit was replaced by `secp_axiom.rs` on
+> halo2-ecc's audited chips, where scalar multiplication is already optimized
+> and GLV is not used. Preserved as an investigation record — do not implement
+> from this document.
+
 > **Outcome (2026):** ✅ **IMPLEMENTED & SHIPPED.** The `point_add_mixed`
 > optimization (Tier 1 of this sketch) halved the secp256k1 witness and dropped
 > the full circuit from `k=24` (which OOM-killed 32 GiB hosts at ~30 GiB RSS)

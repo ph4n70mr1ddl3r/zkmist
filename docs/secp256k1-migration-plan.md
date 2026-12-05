@@ -1,5 +1,12 @@
 # Replace the hand-rolled secp256k1 gadget with `halo2wrong`
 
+> **HISTORICAL (PSE era) — SUPERSEDED.** The outcome documented here never
+> shipped as written: halo2wrong's CRT limbs proved **byte-unextractable**
+> (see `docs/SESSION_HANDOFF.md`, "Key technical facts"), so the migration
+> went to **halo2-ecc on the axiom stack** instead
+> (`circuits/src/secp_axiom.rs`, k=21 — see
+> `docs/axiom-backend-migration.md`). Preserved as an investigation record.
+
 > **Status:** DESIGN / SCOPE — not yet implemented. This is the production track
 > for both (a) removing the #1 audit blocker and (b) potentially halving the
 > proving RAM by reaching k=22.

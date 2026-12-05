@@ -1,7 +1,8 @@
 # ZKMist (ZKM) — Step-by-Step Claim Guide
 
 > **ZKMist** uses Halo2-KZG custom circuits for privacy-preserving claims.
-> Proof generation takes **~10-30 seconds** on any modern CPU.
+> Proof generation takes **~10-40 seconds** on any modern multicore CPU
+> (measured 2026-12-05 — see [docs/benchmarks.md](./docs/benchmarks.md)).
 > See [V2_PLAN.md](./V2_PLAN.md) for architecture details.
 
 A detailed walkthrough for claiming your **10,000 ZKM** tokens via the ZKMist privacy-preserving airdrop on Base.
@@ -63,9 +64,9 @@ The eligibility list is published on GitHub Releases. You'll download it in Step
 
 | Resource | Minimum |
 |----------|---------|
-| **RAM** | ~4 GB (for Merkle tree construction + ~2 GB for proof generation) |
-| **Disk space** | ~3 GB (eligibility list + Merkle tree cache + proof files) |
-| **Internet** | To download ~1.3 GB eligibility list (one time) |
+| **RAM** | ~8 GB free (proof generation peaks ≈5.5 GiB at k=21; the one-time Merkle tree build needs ~4–6 GB) — measured, see [docs/benchmarks.md](./docs/benchmarks.md) |
+| **Disk space** | ~6 GB (2.8 GB eligibility list + KZG SRS cache + proof files) |
+| **Internet** | To download the ~2.8 GB eligibility list (one time) |
 
 ### 3.2 Software
 
@@ -80,10 +81,10 @@ The eligibility list is published on GitHub Releases. You'll download it in Step
 To submit your claim on Base, you'll need:
 
 - **A Base RPC URL** — public endpoints like `https://mainnet.base.org` work, or use a provider like Alchemy, Infura, QuickNode
-- **~$0.15 worth of ETH on Base** — to pay gas for the claim transaction (~510K gas)
+- **~$1 worth of ETH on Base** — to safely cover gas for the claim transaction (~305K gas)
 - **A wallet** — for signing the claim transaction (this can be any wallet; your qualifying address's private key is used only locally for proof generation and never leaves your machine)
 
-> **Gas cost:** Claims cost about **510K gas** on Base, which is roughly **~$0.15** at typical Base gas prices.
+> **Gas cost:** A claim costs **304,591 gas** (measured 2026-12-05 on the real deployed verifier — [docs/benchmarks.md](./docs/benchmarks.md)), which is roughly **$0.03–$0.10** at typical Base gas prices. Budget ~$1 of ETH to be safe.
 
 ---
 
@@ -133,7 +134,7 @@ You should see a list of available commands: `fetch`, `check`, `prove`, `submit`
 ```
 
 **What happens:**
-- Downloads the eligibility list from GitHub Releases (~1.3 GB). This is a list of all ~64.1M qualified Ethereum addresses.
+- Downloads the eligibility list from GitHub Releases (~2.8 GB across 66 files). This is a list of all ~64.1M qualified Ethereum addresses.
 - Verifies the data integrity using SHA-256 checksums and the Merkle root.
 - Builds and caches the Merkle tree locally so you won't need to rebuild it for future proof generations.
 
@@ -236,7 +237,7 @@ After confirming the inputs, the zkVM runs locally:
        Or send to any relayer.
 ```
 
-**Time:** ~1–2 minutes for Merkle tree reconstruction, then ~10-30 seconds for Halo2-KZG proof generation.
+**Time:** first run ~5–10 min for the Merkle tree build (cached afterwards), then ~10–40 seconds for Halo2-KZG proof generation.
 
 **Output:** A proof file saved to your current directory (e.g., `zkmist_proof_2026-05-24.json`).
 
@@ -435,7 +436,7 @@ If you want to run a relayer for others or yourself:
 |---------|----------|
 | `cargo: command not found` | Install Rust: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
 | `halo2 proof failed` | Ensure Rust is installed: https://rustup.rs |
-| Circuit proving error | Check available RAM (~2 GB needed) and disk space for KZG params cache |
+| Circuit proving error | Check available RAM (~8 GB free recommended; proving peaks ≈5.5 GiB) and disk space for the KZG params cache |
 | `light-poseidon` build errors | Requires `ark-bn254`. Ensure the workspace `Cargo.toml` has the correct features enabled |
 | `foundry: command not found` | Only needed for contract development, not for claiming. Skip if you're just a claimant. |
 
@@ -445,7 +446,7 @@ If you want to run a relayer for others or yourself:
 |---------|----------|
 | Download fails | Check your internet connection and GitHub availability. Retry `zkmist fetch`. |
 | SHA-256 checksum mismatch | Delete `~/.zkmist/eligibility/` and re-run `zkmist fetch`. The data may have been corrupted during download. |
-| Disk full | You need ~3 GB free. Clear space and retry. |
+| Disk full | You need ~6 GB free (2.8 GB eligibility list + KZG SRS cache). Clear space and retry. |
 | Fetch never completes | Try running with `--timeout 600` or check your firewall settings. |
 
 ### 8.3 Proof Generation Issues
@@ -453,8 +454,8 @@ If you want to run a relayer for others or yourself:
 | Problem | Solution |
 |---------|----------|
 | "Not in eligibility list" | Your address didn't meet the ≥0.004 ETH cumulative fee threshold before the cutoff. Double-check that you're using an L1 mainnet address (not L2). |
-| Out of memory (OOM) | You need ~4 GB RAM. Close other applications or use a machine with more memory. The streaming tree builder keeps usage low but still needs ~2 GB peak. |
-| Proof generation takes >5 minutes | First run is slower (cold cache). Subsequent runs with the cached tree are faster (~30–90s). Ensure you have no CPU throttling. |
+| Out of memory (OOM) | You need ~8 GB free RAM (proving peaks ≈5.5 GiB at k=21; the streaming tree build adds ~4–6 GB transiently). Close other applications or use a machine with more memory. |
+| Proof generation takes >5 minutes | The proof itself takes ~10–40 s; if the tree wasn't cached yet, the first run also builds it (~5–10 min). Subsequent runs skip the tree build. Ensure you have no CPU throttling. |
 | "Guest program not found" | You need to build it first: `cargo build --release -p zkmist-cli` |
 | "Root mismatch" | The on-chain Merkle root differs from your local root. Your eligibility list may be outdated — re-run `zkmist fetch`. |
 | CLI hangs at "Enter private key" | This is expected — the input is hidden. Type your key and press Enter (you won't see any characters appear). |
@@ -470,7 +471,7 @@ If you want to run a relayer for others or yourself:
 | "Recipient mismatch" | The recipient in the journal doesn't match what you submitted. Do not modify the proof file. |
 | "Root mismatch" (on-chain) | The Merkle root in the proof doesn't match the contract's root. Your local eligibility list may be corrupted or outdated. Re-run `zkmist fetch`. |
 | Transaction reverts with no clear error | Verify your proof locally first: `zkmist verify proof.json` |
-| Gas estimation failed | You may not have enough ETH on Base for gas. Add ~$0.15 worth of ETH to your submitting wallet. |
+| Gas estimation failed | You may not have enough ETH on Base for gas. Add ~$1 worth of ETH to your submitting wallet. |
 
 ### 8.5 General Tips
 
@@ -506,7 +507,7 @@ The first-come, first-served cap of 1M applies globally — space runs out for e
 ### Q: Why Base and not Ethereum mainnet?
 
 Base offers:
-- Significantly lower gas costs (~$0.15 vs. potentially $10+ on mainnet for a 510K gas transaction)
+- Significantly lower gas costs (a 305K-gas claim costs cents on Base vs. potentially $10+ on Ethereum L1)
 - Fast block times
 - EVM compatibility
 - Established ecosystem and bridge infrastructure
@@ -560,7 +561,7 @@ cd zkmist
 cargo build --release -p zkmist-cli
 cargo build --release -p zkmist-cli
 
-# 2. Download eligibility list (~1.3 GB, one time)
+# 2. Download eligibility list (~2.8 GB, one time)
 ./target/release/zkmist fetch
 
 # 3. Check if eligible

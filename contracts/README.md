@@ -8,7 +8,7 @@ Privacy-preserving, community-owned ZKM token airdrop on Base.
 |----------|-------------|
 | `ZKMToken.sol` | ERC-20 with max supply (10B), mintable only by airdrop, burnable by holders |
 | `ZKMAirdrop.sol` | Immutable claim contract — verify Halo2-KZG proof + mint tokens |
-| `Halo2Verifier.sol` | Auto-generated Halo2-KZG proof verifier |
+| `Halo2Verifier.axiom.sol` | Auto-generated KZG verifier (snark-verifier, VK embedded; byte-pinned by the readiness checker) |
 
 ## Usage
 
@@ -41,9 +41,10 @@ forge script script/Deploy.s.sol --rpc-url $BASE_RPC_URL --broadcast
 
 - **Fully immutable**: No admin, no owner, no pause, no upgrade
 - **100% community-owned**: All tokens minted on claim, zero team allocation
-- **Privacy-preserving**: ZK proofs hide the qualified address from the recipient
-- **Gas-efficient**: ~350-400K gas per claim via Halo2-KZG proof verification
-- **Proof system**: Halo2-KZG using BN254 (ecPairing precompile)
+- **Privacy-preserving**: ZK proofs hide the qualified address from on-chain observers — it is never linked to the recipient address on-chain
+- **Gas-efficient**: ≈**305K gas per claim** (measured 2026-12-05 on the real deployed verifier — canonical numbers in [../docs/benchmarks.md](../docs/benchmarks.md))
+- **Proof system**: Halo2-KZG (axiom stack, SHPLONK) using BN254 (ecPairing precompile)
+- **Deployed**: LIVE on Base mainnet since 2026-07-06 — [../DEPLOYMENT_RECORD.md](../DEPLOYMENT_RECORD.md)
 
 ## Claim ABI
 

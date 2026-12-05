@@ -2,7 +2,16 @@
 
 **Version:** 2.0  
 **Date:** 2026-05-30  
-**Status:** Implementation (beta — circuit soundness hardened, production verifier generation remaining)  
+**Status:** HISTORICAL — superseded by [README.md](./README.md),
+[DEPLOYMENT.md](./DEPLOYMENT.md), and
+[docs/axiom-backend-migration.md](./docs/axiom-backend-migration.md). Written
+pre-axiom-migration: numbers and identifiers below (proof k-values, gas
+costs, the legacy Merkle root `0x1eaf…7844`, PSE-era file names) describe the
+retired PSE stack and the pre-axiom tree convention. The committed root is now
+`0x00cf0f…c0ba` under the halo2-base Poseidon convention (`merkle-tree/src/halo2base.rs`),
+the production circuit is k=21 on the axiom stack, measured claim gas is
+304,591 ([docs/benchmarks.md](./docs/benchmarks.md)), and the contracts are
+LIVE on Base mainnet ([DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)).
 **Author:** ZKMist Community  
 
 > **NOTE:** This document describes the current ZKMist architecture using Halo2-KZG custom circuits.  

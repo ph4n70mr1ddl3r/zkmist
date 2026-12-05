@@ -1,12 +1,15 @@
 # Deployment Runbook — ZKMist (ZKM)
 
-> **Status: NOT deployable.** This runbook is the precise, ordered path from the
-> current pre-alpha state to a mainnet deployment. Every step lists the exact
-> command, the success criterion, and the artifact it produces. Do not skip
-> steps or reorder them — each gate exists because deploying an incomplete step
-> is either a brick (every honest claim reverts) or a soundness hole (proofs are
-> forgeable). See [SECURITY.md](./SECURITY.md) for the threat model and
-> [README.md](./README.md) for architecture.
+> **Status: DEPLOYED to Base mainnet on 2026-07-06** (see
+> [DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md); live state:
+> [STATUS.md](./STATUS.md)). This runbook is retained as the precise, ordered
+> path for **any future redeploy** (a circuit change forces a new verifier +
+> new contracts) and as the historical record of how the current deployment
+> was produced. Note one deliberate deviation from the original ordering:
+> **mainnet was deployed before the external audit (Phase 1) and before any
+> Base Sepolia deployment (Phase 5)** — the audit remains open and is tracked
+> in [STATUS.md](./STATUS.md). See [SECURITY.md](./SECURITY.md) for the threat
+> model and [README.md](./README.md) for architecture.
 
 The four blocking issues from the production review, current status:
 
@@ -15,9 +18,12 @@ The four blocking issues from the production review, current status:
 | 1 | On-chain verifier was a non-functional placeholder (all-zero VK) | **RESOLVED.** `contracts/src/Halo2Verifier.axiom.sol` is the real snark-verifier-generated axiom verifier (a `fallback` contract ending in a BN254 ecPairing precompile call `0x8`, 565 non-zero VK constants). Emitted by `circuits/tests/claim_evm_roundtrip.rs` under `ZKMIST_EMIT_VERIFIER` + `ZKMIST_USE_PINNED_SRS`, at circuit **k=21** against the pinned SRS. Readiness checks `[1/8]` + `[1b/8]` are green. |
 | 2 | KZG SRS not pinned → forgeable random SRS | **RESOLVED.** `KZG_SRS_SHA256` / `KZG_SRS_URL` (`cli/src/constants.rs`) pin the PSE perpetual-powers-of-tau **k=23** file (universal; `srs_k ≥ circuit_k`). Provenance is byte-confirmed against the public beaconed ceremony transcript by `tools/src/verify_srs_from_ptau.rs`. Readiness `[1c/8]` (no random SRS) + `[1d/8]` (pinned) are green. |
 | 3 | secp256k1 non-native arithmetic was hand-rolled & unaudited | **Mostly resolved.** The hand-rolled PSE `secp256k1.rs` is replaced by `secp_axiom.rs`, built on **halo2-ecc's audited chips** (`FpChip` / `EccChip::fixed_base_scalar_mult` / `ProperCrtUint`). Remaining custom surface to audit: the pubkey **byte-bridge** (`field_point_to_le_bytes`), the Keccak-256 chip, the Poseidon/Merkle gadgets, and the three-pillar (secp↔Keccak-address↔nullifier) wiring. **Still needs an external audit.** |
-| 4 | No real proof has verified on-chain; no testnet | **Partially open.** The Rust prover generates valid real-KZG proofs (`test_axiom_claim_real_kzg_roundtrip` passes at k=21) and the revm EVM round-trip (`test_claim_circuit_evm_roundtrip`) passes. The committed-verifier on-chain gate (`contracts/test/ZKM.realroundtrip.t.sol`) is **opt-in** (`RUN_REAL_ROUNDTRIP=1`) with an intentionally-uncommitted fixture — a manual pre-mainnet step. No testnet deployment yet. |
+| 4 | No real proof has verified on-chain; no testnet | **Resolved for mainnet (with a deviation).** The Rust prover generates valid real-KZG proofs (`test_axiom_claim_real_kzg_roundtrip` passes at k=21), the revm EVM round-trip (`test_claim_circuit_evm_roundtrip`) passes at **304,591 gas** (measured — [docs/benchmarks.md](./docs/benchmarks.md)), and **real claims have succeeded on Base mainnet** since 2026-07-06 ([DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md)). The committed-verifier on-chain gate (`contracts/test/ZKM.realroundtrip.t.sol`) remains **opt-in** (`RUN_REAL_ROUNDTRIP=1`) with an intentionally-uncommitted fixture. **No testnet deployment was ever made** — mainnet was the first network (see the deviation note in the header). |
 
-> **Bottom line:** still **NOT deployable.** Open work: external audit (Phase 1), the opt-in on-chain fixture round-trip (Phase 4), testnet (Phase 5).
+> **Bottom line:** the contracts are **LIVE and immutable**. Open work:
+> external audit (Phase 1 — the only soundness blocker) and standing
+> post-deployment monitoring (Phase 7). Phases 4/6 are done; Phase 5 (testnet)
+> was skipped by decision, not by omission — if you ever redeploy, run it.
 
 ---
 
@@ -62,9 +68,11 @@ test passes (missing constraint).
 
 ---
 
-## Phase 1 — External audit (parallelizable with Phase 0, blocks Phase 4)
+## Phase 1 — External audit (parallelizable with Phase 0, blocks nothing short of trust)
 
-> Phase 0 is now complete; **Phase 1 is the next gate.**
+> Phase 0 is complete. **Phase 1 is still the only open soundness gate — and,
+> as a documented deviation, mainnet deployment happened before it.** Treat
+> every claim accordingly until it closes.
 
 Commission an independent audit of:
 
@@ -206,6 +214,10 @@ REVERTS with `"Invalid proof"`.
 
 ## Phase 5 — Testnet deployment (Base Sepolia)
 
+> **SKIPPED for the 2026-07-06 deployment** — mainnet was the first network
+> (documented deviation; see [STATUS.md](./STATUS.md)). The script is kept
+> ready: run it before any future redeploy so a regression never hits mainnet
+> first.
 ```bash
 export PRIVATE_KEY=0x...   # deployer wallet, funded with Base Sepolia ETH
 ./scripts/testnet-deploy.sh
@@ -224,28 +236,35 @@ reverts (`"Already claimed"`), and a tampered proof reverts (`"Invalid proof"`).
 
 ---
 
-## Phase 6 — Mainnet deployment (Base)
+## Phase 6 — Mainnet deployment (Base) — ✅ DONE 2026-07-06
 
-Only after Phases 0–5 are green AND the audit report has no open
-Critical/High findings.
+> **Done.** Canonical record (addresses, tx hashes, block, commitments):
+> [DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md). The CLI constants
+> (`AIRDROP_CONTRACT`) and the verifier byte-pin (`MAINNET_VERIFIER_SHA256` in
+> `tools/src/readiness.rs`) were updated post-deployment. Do **not** redeploy
+> unless the circuit changes — the deployment is immutable and a new one
+> fragments the claim surface.
+
+For a future redeploy (only after Phases 0–5 are green AND the audit report
+has no open Critical/High findings):
 
 ```bash
 cd contracts
-forge script script/Deploy.s.sol --rpc-url https://mainnet.base.org --broadcast
-forge verify-contract <addr> Halo2Verifier    --chain base
-forge verify-contract <addr> ZKMToken         --chain base
-forge verify-contract <addr> ZKMAirdrop       --chain base
+./scripts/mainnet-deploy.sh   # readiness gate + chain-id guard + typed confirmation
 ```
 
-Update `AIRDROP_CONTRACT` / `TOKEN_CONTRACT` in `cli/src/constants.rs`,
-rebuild the CLI, cut a release, and publish the eligibility list to GitHub
+Then update `AIRDROP_CONTRACT` / `TOKEN_CONTRACT` in `cli/src/constants.rs`,
+rebuild the CLI, cut a release, publish the eligibility list to GitHub
 Releases with per-file SHA-256 (the CLI verifies these against the hardcoded
-Merkle root on `zkmist fetch`).
+Merkle root on `zkmist fetch`), and append the new deployment to
+[DEPLOYMENT_RECORD.md](./DEPLOYMENT_RECORD.md).
 
 ---
 
-## Phase 7 — Post-deployment monitoring
+## Phase 7 — Post-deployment monitoring — ⚠️ OPEN
 
+> **Open.** The deployed contracts should be monitored per the metrics table
+> in [SECURITY.md](./SECURITY.md) ("Post-Deployment Monitoring").
 ```bash
 cargo run -p zkmist-tools --features monitoring --bin monitor -- \
     <AIRDROP_ADDR> --rpc https://mainnet.base.org --interval 60
@@ -262,14 +281,15 @@ never happen, see the birthday-bound analysis in SECURITY.md). See SECURITY.md
 
 ```
 [x] Phase 0  — axiom circuit suite green (happy-path + 4 negatives + depth-26 @ k=21)
-[ ] Phase 1  — external audit (secp byte-bridge, Keccak, Poseidon/Merkle, wiring)  ← NEXT GATE
+[ ] Phase 1  — external audit (secp byte-bridge, Keccak, Poseidon/Merkle, wiring)  ← OPEN SOUNDNESS ITEM
 [x] Phase 2  — PSE SRS pinned + provenance confirmed; readiness [1c/8]+[1d/8] green
-[x] Phase 3  — Halo2Verifier.axiom.sol is the real pinned-SRS axiom verifier (k=21)
-[ ] Phase 4  — opt-in on-chain round-trip (RUN_REAL_ROUNDTRIP=1) + local anvil mint
-[ ] Phase 5  — real claim mints on Base Sepolia; nullifier replay reverts
-[ ] Phase 6  — mainnet deploy + Basescan verification; CLI constants updated
+[x] Phase 3  — Halo2Verifier.axiom.sol is the real pinned-SRS axiom verifier (k=21); byte-pinned [1f/8]
+[x] Phase 4  — real-KZG → on-chain verifier round-trip green (304,591 gas, docs/benchmarks.md)
+[–] Phase 5  — SKIPPED (mainnet was first — documented deviation; script kept for redeploys)
+[x] Phase 6  — mainnet deployed 2026-07-06 + Basescan-verified; CLI constants updated (DEPLOYMENT_RECORD.md)
 [ ] Phase 7  — monitor running; alerts configured
 ```
 
-`cargo run -p zkmist-tools --bin readiness` should report **all green** before
-Phase 6.
+`cargo run -p zkmist-tools --bin readiness -- --strict` should report **all
+green** before any FUTURE deployment. For the current deployment, only Phase 1
+(audit) and Phase 7 (monitoring) remain open — see [STATUS.md](./STATUS.md).
