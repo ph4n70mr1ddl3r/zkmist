@@ -167,9 +167,11 @@ pub fn cmd_fetch(no_verify: bool) -> Result<(), String> {
 // ── Command: prove (Halo2-KZG) ──────────────────────────────────────────
 
 pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
+    use zeroize::Zeroize;
+
     // ── Step 1: Credentials ──────────────────────────────────────────────
     eprintln!("[1/4] Enter credentials:");
-    let private_key = if let Some(path) = key_file {
+    let mut private_key = if let Some(path) = key_file {
         eprintln!("      Reading private key from: {}", path);
         read_private_key_from_file(path)?
     } else {
@@ -364,6 +366,11 @@ pub fn cmd_prove(key_file: Option<&str>) -> Result<(), String> {
     eprintln!("         to your claim. Store securely and only share with trusted");
     eprintln!("         relayers. The qualified address is NOT revealed on-chain.");
 
+    // Defense-in-depth: wipe the claimant key from memory now that the proof
+    // is generated. (k256's SigningKey is already ZeroizeOnDrop; this covers
+    // the raw [u8; 32] the prover borrowed.)
+    private_key.zeroize();
+
     Ok(())
 }
 
@@ -453,6 +460,10 @@ pub fn cmd_submit(
     }
 
     // Get submitter's private key for gas
+    // (`submitter_key` is zeroized inside the async block once the signer is
+    // constructed — defense-in-depth against the hex string lingering in
+    // memory; note that `--private-key` on the command line is visible in the
+    // process list and shell history, prefer the hidden prompt or --key-file.)
     let submitter_key = if let Some(key_hex) = private_key_hex {
         let hex_str = key_hex.strip_prefix("0x").unwrap_or(key_hex);
         if hex_str.len() != 64 {
@@ -460,8 +471,11 @@ pub fn cmd_submit(
         }
         hex_str.to_string()
     } else if let Some(path) = key_file {
-        let key = read_private_key_from_file(path)?;
-        hex::encode(key)
+        use zeroize::Zeroize;
+        let mut key = read_private_key_from_file(path)?;
+        let encoded = hex::encode(&key);
+        key.zeroize(); // wipe the raw key; the signer will zeroize the hex copy below
+        encoded
     } else {
         eprint!("Submitter private key (for gas, hidden): ");
         io::stderr().flush().ok();
@@ -484,6 +498,10 @@ pub fn cmd_submit(
         let signer: PrivateKeySigner = submitter_key
             .parse()
             .map_err(|e| format!("Invalid private key: {}", e))?;
+        // Wipe the hex string now that the signer holds the key material.
+        let mut submitter_key = submitter_key;
+        use zeroize::Zeroize;
+        submitter_key.zeroize();
         let url: reqwest::Url = rpc.parse().map_err(|e| format!("Invalid RPC URL: {}", e))?;
         let provider = ProviderBuilder::new().wallet(signer).connect_http(url);
 

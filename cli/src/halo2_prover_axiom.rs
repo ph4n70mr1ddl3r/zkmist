@@ -11,6 +11,10 @@
 //! perpetual-powers-of-tau ceremony SRS (`constants::KZG_SRS_URL` /
 //! `KZG_SRS_SHA256`) — the universal k=23 transcript, provenance-confirmed
 //! against the public beaconed ceremony by `tools/src/verify_srs_from_ptau.rs`.
+//! Cached at `~/.zkmist/cache/v2_axiom_srs.bin`. (The committed verifier's
+//! banner mentions `v2_params_k23.bin` — the legacy cache filename under which
+//! the same pinned file was first cached when the verifier was generated; the
+//! hash pin is what matters, not the cache name.)
 //! Only `ZKMIST_DEV_SRS=1` (or an unset trust root) falls back to `gen_srs`,
 //! a toxic-waste SRS for dev/testnet only.
 
@@ -260,10 +264,30 @@ pub fn generate_v2_proof_axiom(
     // (`test_axiom_claim_real_kzg_roundtrip`) and the on-chain `RealRoundtrip`
     // Forge test against the `gen-roundtrip-fixture` output. Enable for an
     // explicit one-off check: `ZKMIST_GEN_VERIFIER=1 zkmist prove ...`.
+    //
+    // ⚠️  GUARD: overwriting a PINNED-SRS verifier (the mainnet artifact,
+    // byte-pinned by the readiness checker as MAINNET_VERIFIER_SHA256 in
+    // `tools/src/readiness.rs`, check [1f/8]) requires an explicit
+    // `ZKMIST_GEN_VERIFIER_FORCE=1` in addition to `ZKMIST_GEN_VERIFIER=1`.
+    // A plain overwrite would silently break the byte-pin and, if the
+    // verifier were ever redeployed from it, the on-chain trust root.
     if std::env::var("ZKMIST_GEN_VERIFIER").as_deref() == Ok("1") {
         let sol_code =
             gen_evm_verifier_sol_code::<AxiomClaimMarker, SHPLONK>(&params, &vk, vec![4]);
         let path = std::path::Path::new("../contracts/src/Halo2Verifier.axiom.sol");
+        if path.exists()
+            && std::fs::read_to_string(path)
+                .map(|c| c.contains("PINNED-SRS VERIFIER"))
+                .unwrap_or(false)
+            && std::env::var("ZKMIST_GEN_VERIFIER_FORCE").as_deref() != Ok("1")
+        {
+            return Err("Refusing to overwrite the PINNED-SRS verifier at \
+                 contracts/src/Halo2Verifier.axiom.sol — it is the mainnet artifact \
+                 byte-pinned by the readiness checker. Re-run with \
+                 ZKMIST_GEN_VERIFIER_FORCE=1 only if you intend to regenerate + \
+                 re-bless MAINNET_VERIFIER_SHA256 and redeploy."
+                .to_string());
+        }
         std::fs::write(path, sol_code).expect("Failed to write verifier");
         eprintln!("      [axiom] verifier regenerated from VK (ZKMIST_GEN_VERIFIER sanity check)");
     }
@@ -271,8 +295,9 @@ pub fn generate_v2_proof_axiom(
     Ok(nullifier_bytes)
 }
 
-// CircuitExt marker for snark-verifier verifier generation (num_instance = 3;
-// non-aggregated → accumulator_indices = None).
+// CircuitExt marker for snark-verifier verifier generation (num_instance = 4:
+// [merkle_root, nullifier, recipient, chain_id]; non-aggregated →
+// accumulator_indices = None).
 use halo2_base::halo2_proofs::{
     circuit::{Layouter, SimpleFloorPlanner},
     plonk::{Circuit, ConstraintSystem, Error},

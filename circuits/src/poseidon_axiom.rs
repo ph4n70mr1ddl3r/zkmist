@@ -1,12 +1,8 @@
 //! Axiom-stack Poseidon hash gadget (`halo2-base`) — Phase 1 of the axiom
 //! backend migration (see `docs/axiom-backend-migration.md`).
 //!
-//! This is the audited-library replacement for the hand-rolled PSE
-//! `poseidon.rs`, intended for the future axiom-backend circuit (Phase 3). It
-//! coexists with `poseidon.rs` until the whole circuit is rewritten onto the
-//! axiom `Context` eDSL — the two stacks use *different* `Fr` types
-//! (`halo2curves-axiom` vs PSE `halo2curves`) and cannot be mixed within one
-//! circuit.
+//! This is the audited-library replacement for the retired hand-rolled PSE
+//! `poseidon.rs`.
 //!
 //! # Permutation parameters — Circom / light-poseidon compatible
 //!
@@ -36,12 +32,12 @@
 //!
 //! Resolution: the circuit uses halo2-base's convention, and the off-chain
 //! tree + nullifier are rebuilt under the SAME convention by
-//! `zkmist_merkle_tree::halo2base` (the CLI's production path). Option (a) of
-//! the original Phase-3 decision was taken. This is proven end-to-end by
+//! `zkmist_merkle_tree::halo2base` (the CLI's production path). This is
+//! proven end-to-end by
 //! `tests/claim_axiom.rs::test_axiom_claim_verifies_offchain_tree`, which
 //! builds a tree with the off-chain tooling and verifies it inside the circuit.
 //! The legacy light-poseidon/Circom API in `merkle-tree/src/lib.rs` is retained
-//! only for the removed PSE stack and is NOT what the axiom circuit verifies.
+//! only for the retired PSE stack and is NOT what the axiom circuit verifies.
 
 use ff::{Field, PrimeField};
 use halo2_base::{

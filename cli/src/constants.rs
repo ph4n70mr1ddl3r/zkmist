@@ -14,7 +14,10 @@ pub const CHAIN_ID: u64 = 8453; // Base
 pub const DEFAULT_RPC_URL: &str = "https://mainnet.base.org";
 
 /// Fallback gas limit for claim transactions when RPC estimation fails.
-/// The typical claim costs ~350-400K gas (Halo2-KZG verification + mint).
+/// The real claim costs **304,591 gas** (measured 2026-12-05 on the deployed
+/// k=21 axiom verifier — canonical numbers in docs/benchmarks.md); 700K is a
+/// ~2.3× safety multiple. Estimation normally succeeds, so this only fires on
+/// RPCs that reject `eth_estimateGas`.
 pub const FALLBACK_GAS_LIMIT: u64 = 700_000;
 
 /// GitHub Release tag hosting the official eligibility list.
@@ -56,8 +59,10 @@ pub const KNOWN_MERKLE_ROOT: &str =
 
 /// ZKMAirdrop contract address on Base mainnet.
 /// Deployed by scripts/mainnet-deploy.sh (broadcast Deploy.s.sol/8453) at
-/// block 48275440 on 2026-07-06. Immutable contract — no upgrade path. The
-/// canonical deployment record is contracts/broadcast/Deploy.s.sol/8453/.
+/// block 48275440 on 2026-07-06. Immutable contract — no upgrade path.
+/// Canonical record (all three addresses + tx hashes + commitments):
+/// DEPLOYMENT_RECORD.md at the repo root (committed). The raw broadcast runs
+/// stay gitignored under contracts/broadcast/Deploy.s.sol/8453/.
 /// If a new deployment is ever needed, update this constant and rebuild:
 ///   cargo build --release -p zkmist-cli
 pub const AIRDROP_CONTRACT: &str = "0x4c750652C84Ce52215c093Bd693f63DefDbAe14a";

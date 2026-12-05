@@ -15,9 +15,6 @@
 //! `ProperCrtUint` keeps a **positional** truncation (base `2^limb_bits`,
 //! little-endian) alongside its CRT native cell, so each limb decomposes
 //! cleanly into bytes (see `tests/secp_axiom.rs` for the end-to-end proof).
-//!
-//! Coexists with the PSE `secp256k1.rs` until the full circuit rewrite (Phase 3);
-//! the two stacks use different `Fr` types and cannot mix in one circuit.
 
 use halo2_base::{
     gates::{GateInstructions, RangeInstructions},

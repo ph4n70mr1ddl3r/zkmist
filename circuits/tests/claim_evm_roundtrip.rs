@@ -52,8 +52,8 @@ const TREE_DEPTH: usize = 26;
 const K: u32 = 21;
 
 /// `CircuitExt` marker for snark-verifier verifier generation (num_instance =
-/// 3; non-aggregated → accumulator_indices = None). Mirrors the prover's
-/// `AxiomClaimMarker`.
+/// 4: [merkle_root, nullifier, recipient, chain_id]; non-aggregated →
+/// accumulator_indices = None). Mirrors the prover's `AxiomClaimMarker`.
 struct AxiomClaimMarker;
 impl Circuit<Fr> for AxiomClaimMarker {
     type Config = ();
@@ -187,8 +187,33 @@ fn test_claim_circuit_evm_roundtrip() {
         // KZG SRS transparently serves a smaller circuit (extra powers unused);
         // this is the production path. Provenance of the file itself is an
         // external-trust step (docs/kzg-srs.md §2.2) — not established here.
-        let p = std::env::var("ZKMIST_SRS_FILE")
-            .unwrap_or_else(|_| "/home/riddler/.zkmist/cache/v2_params_k23.bin".to_string());
+        //
+        // Path resolution: explicit `ZKMIST_SRS_FILE` wins; otherwise try the
+        // CLI's cache file first (`v2_axiom_srs.bin`, what `load_srs_axiom`
+        // downloads), then the legacy `v2_params_k23.bin` name used when the
+        // committed verifier was generated. Never hard-code a user's home dir.
+        let home = std::env::var("HOME").unwrap_or_default();
+        let candidates: Vec<String> = if home.is_empty() {
+            vec![]
+        } else {
+            vec![
+                format!("{home}/.zkmist/cache/v2_axiom_srs.bin"),
+                format!("{home}/.zkmist/cache/v2_params_k23.bin"),
+            ]
+        };
+        let p = match std::env::var("ZKMIST_SRS_FILE") {
+            Ok(p) => p,
+            Err(_) => candidates
+                .iter()
+                .find(|c| std::path::Path::new(c).exists())
+                .cloned()
+                .unwrap_or_else(|| {
+                    candidates
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "~/.zkmist/cache/v2_axiom_srs.bin".to_string())
+                }),
+        };
         eprintln!("[roundtrip] loading PINNED SRS ({p}) for the k={K} circuit...");
         let f = std::fs::File::open(&p).expect("open pinned SRS");
         let params =

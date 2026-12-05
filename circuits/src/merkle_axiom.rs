@@ -3,8 +3,7 @@
 //!
 //! Verifies a 26-level Poseidon Merkle proof of address membership in the
 //! eligibility tree, on the axiom `Context` eDSL, using [`poseidon_axiom`]'s
-//! interior hasher. Coexists with the PSE `merkle.rs` until the full circuit is
-//! rewritten (Phase 3); the two stacks use different `Fr` types.
+//! interior hasher.
 //!
 //! # Merkle path convention
 //!
@@ -13,7 +12,7 @@
 //! path_index[i] = 1 → current is RIGHT child → parent = poseidon(sibling, current)
 //! ```
 //!
-//! # Sponge-convention note (RESOLVED)
+//! # Sponge convention (halo2-base — the production convention)
 //!
 //! This gadget hashes with halo2-base's Poseidon sponge (see the note in
 //! `poseidon_axiom.rs`), which differs from the light-poseidon/Circom

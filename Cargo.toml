@@ -14,16 +14,13 @@ resolver = "2"
 # optional: crates.io `halo2_proofs` 0.3.2 has NO KZG support (it is the
 # trustless IPA-only fork). Proofs generated under crates.io halo2 are IPA
 # proofs that can NEVER verify in the KZG `Halo2Verifier.sol` on-chain
-# (different commitment scheme + Blake2b vs Keccak256 transcript). Unifying
-# the whole workspace on the PSE fork makes the CLI prover generate real KZG
-# proofs (BN254 pairing, Keccak256 transcript) that match the on-chain
-# verifier, and lets `gen-production-verifier` join this workspace (no more
-# separate-workspace version split).
-#
-# The PSE fork's `ConstraintSystem` API differs from crates.io at 6
-# `query_fixed` + 2 `lookup` call sites; `circuits/src/compat.rs` routes both
-# to the fork signatures (the `git-fork-api` feature is now always enabled —
-# see circuits/Cargo.toml — so the shim is a thin, audited layer rather than a
-# fork-switching abstraction).
+# (different commitment scheme + Blake2b vs Keccak256 transcript). The PSE
+# fork's `ParamsKZG` serialization is byte-compatible with the axiom stack's,
+# which is what lets the whole workspace consume the same pinned ceremony SRS
+# the CLI prover downloads and the on-chain verifier was emitted against.
+# (The retired PSE-era workflow — `gen-production-verifier` and the
+# `circuits/src/compat.rs` fork-API shim — no longer exists; the production
+# circuit and prover are entirely on the axiom `halo2-base` +
+# `snark-verifier-sdk` stack, which vendors its own halo2 fork.)
 halo2_proofs = { git = "https://github.com/privacy-scaling-explorations/halo2", tag = "v0.3.0" }
 halo2curves = "0.6.1"

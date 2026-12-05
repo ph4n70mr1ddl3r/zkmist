@@ -1008,7 +1008,8 @@ mod tests {
 
     #[test]
     fn test_extract_vk_k_regenerated_k24_line() {
-        // The form gen-production-verifier emits once the real VK lands at k=23.
+        // A synthetic k=24 VK marker line — verifies the parser accepts other
+        // degrees than the current production k=21 (e.g. for future redeploys).
         let line = "            mstore(0x0040, 0x0000000000000000000000000000000000000000000000000000000000000018) // k\n";
         assert_eq!(extract_vk_k(line), Some(24));
     }
@@ -1054,7 +1055,7 @@ mod tests {
 
     #[test]
     fn test_uses_random_srs_flags_paramskzg_setup() {
-        // The form gen-production-verifier uses.
+        // The random-SRS shape a mis-generated verifier would carry.
         let src = "    let params = ParamsKZG::<halo2curves::bn256::Bn256>::setup(k, &mut rng);\n";
         assert!(uses_random_srs(src));
     }
@@ -1170,9 +1171,11 @@ mod tests {
         // Trust root is now pinned. This tripwire guards against two silent
         // regressions: (a) KZG_SRS_SHA256 being cleared back to empty, and
         // (b) it being repinned to a malformed value. Repinning to a DIFFERENT
-        // digest also requires regenerating Halo2VerifyingKey.sol (via
-        // gen-production-verifier --emit) and rerunning ZKM.realroundtrip.t.sol
-        // — see docs/kzg-srs.md §2.2 (provenance must be re-confirmed).
+        // digest also requires regenerating the on-chain verifier (via
+        // `test_claim_circuit_evm_roundtrip` with ZKMIST_EMIT_VERIFIER +
+        // ZKMIST_USE_PINNED_SRS=1), re-blessing MAINNET_VERIFIER_SHA256, and
+        // rerunning ZKM.realroundtrip.t.sol — see docs/kzg-srs.md §2.2
+        // (provenance must be re-confirmed).
         let constants_path = repo_root().join("cli/src/constants.rs");
         let hash = extract_constant(&constants_path, "KZG_SRS_SHA256")
             .expect("KZG_SRS_SHA256 must be pinned (readiness [1d/8] fails without it)");
