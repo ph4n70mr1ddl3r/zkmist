@@ -17,6 +17,7 @@
 | Merkle root | `0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0ba` |
 | Contracts | Fully immutable — no owner, no admin, no pause, no upgrade path |
 | Claim window | Open until **2027-01-01 00:00:00 UTC** (10,000 ZKM per claim, max 1,000,000 claims) |
+| Announcement | [BitcoinTalk \[ANN\] thread](https://bitcointalk.org/index.php?topic=5602128) |
 
 Live claim/supply counters: run `zkmist status`, or query `totalClaims()` / `totalSupply()` on-chain.
 

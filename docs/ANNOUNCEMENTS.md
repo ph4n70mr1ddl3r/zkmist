@@ -130,6 +130,8 @@ Feedback, independent SRS/bytecode verifications, and PRs on the CLI/tooling are
 
 ## 3. Bitcointalk `[ANN]` Post (BBCode)
 
+> **LIVE:** https://bitcointalk.org/index.php?topic=5602128
+
 ```bbcode
 [center][size=18pt][b]ZKMist ($ZKM) — Privacy-Preserving Halo2-KZG Airdrop on Base[/b][/size]
 [b]No Premine • No Team Allocation • No Admin Keys • 100% Open-Source & Immutable[/b]
