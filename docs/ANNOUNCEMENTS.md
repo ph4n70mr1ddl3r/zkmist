@@ -170,7 +170,7 @@ Merkle Root:   0x00cf0fa589ba3f949eec2774dca17df0c00a99497b31d70b76767d4dba38c0b
 
 [size=13pt][b]How the Zero-Knowledge Proof Works[/b][/size]
 The Halo2 circuit proves in zero knowledge:
-[list=1]
+[list type=decimal]
 [li]Knowledge of secp256k1 private key [tt]K < n[/tt] deriving Ethereum address [tt]keccak256(K·G)[12..32][/tt][/li]
 [li]Membership of [tt]poseidon(address)[/tt] in the depth-26 eligibility Merkle tree[/li]
 [li]Correct derivation of deterministic nullifier [tt]poseidon(K mod p_BN254, "ZKMist_V2_NULLIFIER")[/tt][/li]
